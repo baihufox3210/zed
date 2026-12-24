@@ -1531,6 +1531,8 @@ fn initialize_pane(
             toolbar.add_item(basedpyright_banner, window, cx);
             let image_view_toolbar = cx.new(|_| image_viewer::ImageViewToolbarControls::new());
             toolbar.add_item(image_view_toolbar, window, cx);
+            let pdf_view_toolbar = cx.new(|_| pdf_viewer::PdfViewToolbarControls::new());
+            toolbar.add_item(pdf_view_toolbar, window, cx);
         })
     });
 }
@@ -6527,6 +6529,7 @@ mod tests {
                 "outline",
                 "outline_panel",
                 "pane",
+                "pdf_viewer",
                 "picker",
                 "project_bookmarks",
                 "project_panel",
@@ -6764,6 +6767,7 @@ mod tests {
                 cx,
             );
             image_viewer::init(cx);
+            pdf_viewer::init(cx);
             language_model::init(cx);
             client::RefreshLlmTokenListener::register(
                 app_state.client.clone(),

@@ -79,7 +79,10 @@ pub use environment::ProjectEnvironment;
 
 use futures::{
     FutureExt as _, StreamExt,
-    channel::mpsc::{self, UnboundedReceiver},
+    channel::{
+        mpsc::{self, UnboundedReceiver},
+        oneshot,
+    },
     future::try_join_all,
 };
 pub use image_store::{ImageItem, ImageStore};
@@ -254,15 +257,35 @@ pub struct Project {
     settings_observer: Entity<SettingsObserver>,
     toolchain_store: Option<Entity<ToolchainStore>>,
     agent_location: Option<AgentLocation>,
-    downloading_files: Arc<Mutex<HashMap<(WorktreeId, String), DownloadingFile>>>,
+    downloading_files: Arc<Mutex<HashMap<u64, DownloadingFile>>>,
     last_worktree_paths: WorktreePaths,
 }
 
 struct DownloadingFile {
-    destination_path: PathBuf,
+    destination: DownloadDestination,
     chunks: Vec<u8>,
     total_size: u64,
-    file_id: Option<u64>, // Set when we receive the State message
+}
+
+enum DownloadDestination {
+    Disk(PathBuf),
+    Memory(oneshot::Sender<Vec<u8>>),
+}
+
+impl DownloadDestination {
+    async fn write(self, content: Vec<u8>) {
+        match self {
+            Self::Disk(path) => match smol::fs::write(&path, &content).await {
+                Ok(()) => log::info!("wrote downloaded file to {path:?}"),
+                Err(error) => log::error!("failed to write downloaded file {path:?}: {error:?}"),
+            },
+            Self::Memory(sender) => {
+                if sender.send(content).is_err() {
+                    log::debug!("downloaded file is no longer needed");
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3316,15 +3339,57 @@ impl Project {
         destination_path: PathBuf,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        log::debug!(
-            "download_file called: worktree_id={:?}, path={:?}, destination={:?}",
+        self.download_file_to(
             worktree_id,
             path,
-            destination_path
-        );
+            DownloadDestination::Disk(destination_path),
+            cx,
+        )
+    }
 
+    /// Loads the raw contents of a file, fetching it from the remote server if
+    /// the project is not local.
+    pub fn load_binary_file(
+        &mut self,
+        project_path: &ProjectPath,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<u8>>> {
+        if self.is_local() {
+            let Some(worktree) = self.worktree_for_id(project_path.worktree_id, cx) else {
+                return Task::ready(Err(anyhow!("no such worktree")));
+            };
+            let load_file = worktree.update(cx, |worktree, cx| {
+                worktree.load_binary_file(&project_path.path, cx)
+            });
+            return cx.background_spawn(async move { Ok(load_file.await?.content) });
+        }
+        if self.is_via_collab() {
+            return Task::ready(Err(anyhow!(
+                "Opening binary files is not supported in shared projects"
+            )));
+        }
+
+        let (sender, receiver) = oneshot::channel();
+        let download = self.download_file_to(
+            project_path.worktree_id,
+            project_path.path.clone(),
+            DownloadDestination::Memory(sender),
+            cx,
+        );
+        cx.background_spawn(async move {
+            download.await?;
+            receiver.await.context("file download was interrupted")
+        })
+    }
+
+    fn download_file_to(
+        &mut self,
+        worktree_id: WorktreeId,
+        path: Arc<RelPath>,
+        destination: DownloadDestination,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         let Some(remote_client) = &self.remote_client else {
-            log::error!("download_file: not a remote project");
             return Task::ready(Err(anyhow!("not a remote project")));
         };
 
@@ -3333,45 +3398,33 @@ impl Project {
         // because SSH projects have client_state: Local but still need to communicate with remote server
         let project_id = self.remote_id().unwrap_or(REMOTE_SERVER_PROJECT_ID);
         let downloading_files = self.downloading_files.clone();
-        let path_str = path.as_unix_str().to_owned();
 
         static NEXT_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let file_id = NEXT_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         // Register BEFORE sending request to avoid race condition
-        let key = (worktree_id, path_str.clone());
-        log::debug!(
-            "download_file: pre-registering download with key={:?}, file_id={}",
-            key,
-            file_id
-        );
         downloading_files.lock().insert(
-            key,
+            file_id,
             DownloadingFile {
-                destination_path: destination_path,
+                destination,
                 chunks: Vec::new(),
                 total_size: 0,
-                file_id: Some(file_id),
             },
         );
-        log::debug!(
-            "download_file: sending DownloadFileByPath request, path_str={}",
-            path_str
-        );
 
-        cx.spawn(async move |_this, _cx| {
-            log::debug!("download_file: sending request with file_id={}...", file_id);
+        cx.background_spawn(async move {
             let response = proto_client
                 .request(proto::DownloadFileByPath {
                     project_id,
                     worktree_id: worktree_id.to_proto(),
-                    path: path_str.clone(),
+                    path: path.as_unix_str().to_owned(),
                     file_id,
                 })
-                .await?;
-
-            log::debug!("download_file: got response, file_id={}", response.file_id);
-            // The file_id is set from the State message, we just confirm the request succeeded
+                .await;
+            if response.is_err() {
+                downloading_files.lock().remove(&file_id);
+            }
+            response?;
             Ok(())
         })
     }
@@ -5470,7 +5523,7 @@ impl Project {
             return Task::ready(Ok(()));
         };
 
-        let (released_tx, released_rx) = futures::channel::oneshot::channel();
+        let (released_tx, released_rx) = oneshot::channel();
         let released_tx = std::sync::Arc::new(Mutex::new(Some(released_tx)));
         let release_subscription =
             cx.observe_release(&worktree, move |_project, _released_worktree, _cx| {
@@ -6428,142 +6481,42 @@ impl Project {
         mut cx: AsyncApp,
     ) -> Result<()> {
         use proto::create_file_for_peer::Variant;
-        log::debug!("handle_create_file_for_peer: received message");
 
-        let downloading_files: Arc<Mutex<HashMap<(WorktreeId, String), DownloadingFile>>> =
-            this.update(&mut cx, |this, _| this.downloading_files.clone());
+        let downloading_files = this.update(&mut cx, |this, _| this.downloading_files.clone());
 
-        match &envelope.payload.variant {
+        let (file_id, is_complete) = match envelope.payload.variant {
             Some(Variant::State(state)) => {
-                log::debug!(
-                    "handle_create_file_for_peer: got State: id={}, content_size={}",
-                    state.id,
-                    state.content_size
-                );
-
-                // Extract worktree_id and path from the File field
-                if let Some(ref file) = state.file {
-                    let worktree_id = WorktreeId::from_proto(file.worktree_id);
-                    let path = file.path.clone();
-                    let key = (worktree_id, path);
-                    log::debug!("handle_create_file_for_peer: looking up key={:?}", key);
-
-                    let empty_file_destination: Option<PathBuf> = {
-                        let mut files = downloading_files.lock();
-                        log::trace!(
-                            "handle_create_file_for_peer: current downloading_files keys: {:?}",
-                            files.keys().collect::<Vec<_>>()
-                        );
-
-                        if let Some(file_entry) = files.get_mut(&key) {
-                            file_entry.total_size = state.content_size;
-                            file_entry.file_id = Some(state.id);
-                            log::debug!(
-                                "handle_create_file_for_peer: updated file entry: total_size={}, file_id={}",
-                                state.content_size,
-                                state.id
-                            );
-                        } else {
-                            log::warn!(
-                                "handle_create_file_for_peer: key={:?} not found in downloading_files",
-                                key
-                            );
-                        }
-
-                        if state.content_size == 0 {
-                            // No chunks will arrive for an empty file; write it now.
-                            files.remove(&key).map(|entry| entry.destination_path)
-                        } else {
-                            None
-                        }
-                    };
-
-                    if let Some(destination) = empty_file_destination {
-                        log::debug!(
-                            "handle_create_file_for_peer: writing empty file to {:?}",
-                            destination
-                        );
-                        match smol::fs::write(&destination, &[] as &[u8]).await {
-                            Ok(_) => log::info!(
-                                "handle_create_file_for_peer: successfully wrote file to {:?}",
-                                destination
-                            ),
-                            Err(e) => log::error!(
-                                "handle_create_file_for_peer: failed to write empty file: {:?}",
-                                e
-                            ),
-                        }
-                    }
-                } else {
-                    log::warn!("handle_create_file_for_peer: State has no file field");
-                }
+                let mut files = downloading_files.lock();
+                let Some(file) = files.get_mut(&state.id) else {
+                    log::warn!("received state for unknown file download {}", state.id);
+                    return Ok(());
+                };
+                file.total_size = state.content_size;
+                // No chunks will arrive for an empty file.
+                (state.id, state.content_size == 0)
             }
             Some(Variant::Chunk(chunk)) => {
-                log::debug!(
-                    "handle_create_file_for_peer: got Chunk: file_id={}, data_len={}",
+                let mut files = downloading_files.lock();
+                let Some(file) = files.get_mut(&chunk.file_id) else {
+                    log::warn!("received chunk for unknown file download {}", chunk.file_id);
+                    return Ok(());
+                };
+                file.chunks.extend_from_slice(&chunk.data);
+                (
                     chunk.file_id,
-                    chunk.data.len()
-                );
-
-                // Extract data while holding the lock, then release it before await
-                let (key_to_remove, write_info): (
-                    Option<(WorktreeId, String)>,
-                    Option<(PathBuf, Vec<u8>)>,
-                ) = {
-                    let mut files = downloading_files.lock();
-                    let mut found_key: Option<(WorktreeId, String)> = None;
-                    let mut write_data: Option<(PathBuf, Vec<u8>)> = None;
-
-                    for (key, file_entry) in files.iter_mut() {
-                        if file_entry.file_id == Some(chunk.file_id) {
-                            file_entry.chunks.extend_from_slice(&chunk.data);
-                            log::debug!(
-                                "handle_create_file_for_peer: accumulated {} bytes, total_size={}",
-                                file_entry.chunks.len(),
-                                file_entry.total_size
-                            );
-
-                            if file_entry.chunks.len() as u64 >= file_entry.total_size
-                                && file_entry.total_size > 0
-                            {
-                                let destination = file_entry.destination_path.clone();
-                                let content = std::mem::take(&mut file_entry.chunks);
-                                found_key = Some(key.clone());
-                                write_data = Some((destination, content));
-                            }
-                            break;
-                        }
-                    }
-                    (found_key, write_data)
-                }; // MutexGuard is dropped here
-
-                // Perform the async write outside the lock
-                if let Some((destination, content)) = write_info {
-                    log::debug!(
-                        "handle_create_file_for_peer: writing {} bytes to {:?}",
-                        content.len(),
-                        destination
-                    );
-                    match smol::fs::write(&destination, &content).await {
-                        Ok(_) => log::info!(
-                            "handle_create_file_for_peer: successfully wrote file to {:?}",
-                            destination
-                        ),
-                        Err(e) => log::error!(
-                            "handle_create_file_for_peer: failed to write file: {:?}",
-                            e
-                        ),
-                    }
-                }
-
-                // Remove the completed entry
-                if let Some(key) = key_to_remove {
-                    downloading_files.lock().remove(&key);
-                    log::debug!("handle_create_file_for_peer: removed completed download entry");
-                }
+                    file.total_size > 0 && file.chunks.len() as u64 >= file.total_size,
+                )
             }
             None => {
-                log::warn!("handle_create_file_for_peer: got None variant");
+                log::warn!("received a file download message without a variant");
+                return Ok(());
+            }
+        };
+
+        if is_complete {
+            let file = downloading_files.lock().remove(&file_id);
+            if let Some(file) = file {
+                file.destination.write(file.chunks).await;
             }
         }
 

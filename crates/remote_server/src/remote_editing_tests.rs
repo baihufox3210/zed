@@ -742,6 +742,51 @@ async fn test_remote_project_image_source(cx: &mut TestAppContext, server_cx: &m
 }
 
 #[gpui::test]
+async fn test_remote_load_binary_file(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    // Larger than the chunks that the server splits files into.
+    let large_content = (0..3 * 1024 * 1024 + 7)
+        .map(|index: u32| (index % 251) as u8)
+        .collect::<Vec<_>>();
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/code/project"), json!({})).await;
+    fs.insert_file(path!("/code/project/large.pdf"), large_content.clone())
+        .await;
+    fs.insert_file(path!("/code/project/empty.pdf"), Vec::new())
+        .await;
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .expect("remote worktree should open");
+    let worktree_id = worktree.read_with(cx, |worktree, _cx| worktree.id());
+    let load_file = |path: &str, cx: &mut TestAppContext| {
+        let project_path = ProjectPath {
+            worktree_id,
+            path: rel_path(path).into(),
+        };
+        project.update(cx, |project, cx| {
+            project.load_binary_file(&project_path, cx)
+        })
+    };
+
+    let first_load = load_file("large.pdf", cx);
+    let concurrent_load = load_file("large.pdf", cx);
+    let first_content = first_load.await.expect("the file should load");
+    assert!(first_content == large_content);
+    let concurrent_content = concurrent_load.await.expect("the file should load");
+    assert!(concurrent_content == large_content);
+
+    let empty_content = load_file("empty.pdf", cx)
+        .await
+        .expect("the empty file should load");
+    assert!(empty_content.is_empty());
+    assert!(load_file("missing.pdf", cx).await.is_err());
+}
+
+#[gpui::test]
 async fn test_remote_project_search(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     let fs = FakeFs::new(server_cx.executor());
     fs.insert_tree(

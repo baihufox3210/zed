@@ -1684,6 +1684,28 @@
     },
   },
   {
+    "context": "PdfViewer",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-=": "pdf_viewer::ZoomIn",
+      "cmd-+": "pdf_viewer::ZoomIn",
+      "cmd--": "pdf_viewer::ZoomOut",
+      "cmd-0": "pdf_viewer::ResetZoom",
+      "cmd-shift-0": "pdf_viewer::FitToWidth",
+      "cmd-k r": "editor::RevealInFileManager",
+      "up": "pdf_viewer::ScrollUp",
+      "down": "pdf_viewer::ScrollDown",
+      "pageup": "pdf_viewer::ScrollPageUp",
+      "pagedown": "pdf_viewer::ScrollPageDown",
+      "home": "pdf_viewer::ScrollToTop",
+      "end": "pdf_viewer::ScrollToBottom",
+      "cmd-up": "pdf_viewer::ScrollToTop",
+      "cmd-down": "pdf_viewer::ScrollToBottom",
+      "left": "pdf_viewer::PreviousPage",
+      "right": "pdf_viewer::NextPage",
+    },
+  },
+  {
     "context": "RunModal",
     "bindings": {
       "cmd-1": "new_process_modal::ActivateTaskTab",
