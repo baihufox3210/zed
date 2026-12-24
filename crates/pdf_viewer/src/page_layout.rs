@@ -36,10 +36,28 @@ pub struct PageLayout {
 /// A location in the document that is independent of the zoom level.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DocumentPosition {
-    page_index: usize,
-    page_fraction: Point<f32>,
+    pub page_index: usize,
+    pub page_fraction: Point<f32>,
     /// The distance to the page for locations in the margins, which don't scale.
-    margin_offset: Point<Pixels>,
+    pub margin_offset: Point<Pixels>,
+}
+
+/// A part of a page that is rasterized separately, because the page is too large
+/// to do so at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetailRegion {
+    pub page_size: Size<u32>,
+    pub bounds: Bounds<u32>,
+}
+
+impl DetailRegion {
+    pub fn contains(&self, other: &Self) -> bool {
+        self.page_size == other.page_size
+            && self.bounds.left() <= other.bounds.left()
+            && self.bounds.top() <= other.bounds.top()
+            && self.bounds.right() >= other.bounds.right()
+            && self.bounds.bottom() >= other.bounds.bottom()
+    }
 }
 
 impl PageLayout {
@@ -142,19 +160,67 @@ impl PageLayout {
         Some(point_in_page(page, position.page_fraction) + position.margin_offset)
     }
 
-    pub fn bitmap_size(&self, page_index: usize) -> Option<Size<u16>> {
-        let page_size = self.pages.get(page_index)?.size;
-        let width = f32::from(page_size.width) * self.scale_factor;
-        let height = f32::from(page_size.height) * self.scale_factor;
-        let reduction = (MAX_BITMAP_PIXELS / (width * height))
+    /// The size of the page in device pixels.
+    fn device_size(&self, page_index: usize) -> Option<Size<f32>> {
+        let page = self.pages.get(page_index)?;
+        Some(
+            page.size
+                .map(|dimension| (f32::from(dimension) * self.scale_factor).round()),
+        )
+    }
+
+    pub fn bitmap_size(&self, page_index: usize) -> Option<Size<u32>> {
+        let device_size = self.device_size(page_index)?;
+        let reduction = (MAX_BITMAP_PIXELS / (device_size.width * device_size.height))
             .sqrt()
-            .min(MAX_BITMAP_DIMENSION / width.max(height))
+            .min(MAX_BITMAP_DIMENSION / device_size.width.max(device_size.height))
             .min(1.0);
-        let to_bitmap_dimension = |dimension: f32| (dimension * reduction).round().max(1.0) as u16;
-        Some(size(
-            to_bitmap_dimension(width),
-            to_bitmap_dimension(height),
-        ))
+        Some(device_size.map(|dimension| (dimension * reduction).round().max(1.0) as u32))
+    }
+
+    /// The part of the page within the viewport, extended by the given fraction of
+    /// the viewport. Returns `None` if the bitmap of the page isn't reduced.
+    pub fn detail_region(
+        &self,
+        page_index: usize,
+        viewport: Bounds<Pixels>,
+        overscan: f32,
+    ) -> Option<DetailRegion> {
+        let page = self.pages.get(page_index)?;
+        let page_size = self
+            .device_size(page_index)?
+            .map(|dimension| dimension as u32);
+        if self.bitmap_size(page_index)? == page_size {
+            return None;
+        }
+
+        let range = |start: Pixels, length: Pixels, page_start: Pixels, page_length: u32| {
+            let length = f32::from(length) * self.scale_factor;
+            let overscan = (length * overscan)
+                .min((MAX_BITMAP_DIMENSION - length) / 2.0 - 1.0)
+                .max(0.0);
+            let start = f32::from(start - page_start) * self.scale_factor;
+            let end = (start + length + overscan).ceil().max(0.0) as u32;
+            let start = (start - overscan).floor().max(0.0) as u32;
+            let end = end.min(page_length);
+            (end > start).then_some((start, end - start))
+        };
+        let (left, width) = range(
+            viewport.left(),
+            viewport.size.width,
+            page.left(),
+            page_size.width,
+        )?;
+        let (top, height) = range(
+            viewport.top(),
+            viewport.size.height,
+            page.top(),
+            page_size.height,
+        )?;
+        Some(DetailRegion {
+            page_size,
+            bounds: Bounds::new(point(left, top), size(width, height)),
+        })
     }
 }
 
@@ -278,8 +344,8 @@ mod tests {
             let bitmap_size = layout(page_size, zoom_level, 2.0)
                 .bitmap_size(0)
                 .expect("the page should exist");
-            let width = u32::from(bitmap_size.width);
-            let height = u32::from(bitmap_size.height);
+            let width = bitmap_size.width;
+            let height = bitmap_size.height;
             assert!(width >= 1 && height >= 1);
             assert!(width.max(height) <= 8192);
             assert!(width * height <= 17 * 1024 * 1024);

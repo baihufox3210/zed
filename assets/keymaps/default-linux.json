@@ -1652,6 +1652,9 @@
       "ctrl-end": "pdf_viewer::ScrollToBottom",
       "left": "pdf_viewer::PreviousPage",
       "right": "pdf_viewer::NextPage",
+      "ctrl-c": "editor::Copy",
+      "ctrl-a": "editor::SelectAll",
+      "ctrl-f": "buffer_search::Deploy",
     },
   },
   {

@@ -272,6 +272,11 @@ enum DownloadDestination {
     Memory(oneshot::Sender<Vec<u8>>),
 }
 
+enum DownloadUpdate {
+    Size(u64, u64),
+    Chunk(u64, Vec<u8>),
+}
+
 impl DownloadDestination {
     async fn write(self, content: Vec<u8>) {
         match self {
@@ -1305,6 +1310,7 @@ impl Project {
         client.add_entity_request_handler(Self::handle_find_search_candidates_chunk);
         client.add_entity_message_handler(Self::handle_find_search_candidates_cancel);
         client.add_entity_message_handler(Self::handle_create_file_for_peer);
+        client.add_entity_request_handler(Self::handle_download_file_by_path);
 
         WorktreeStore::init(&client);
         BufferStore::init(&client);
@@ -3141,6 +3147,7 @@ impl Project {
             *sharing_has_stopped = true;
             self.client_subscriptions.clear();
             self.collaborators.clear();
+            self.downloading_files.lock().clear();
             self.worktree_store.update(cx, |store, cx| {
                 store.disconnected_from_host(cx);
             });
@@ -3347,8 +3354,8 @@ impl Project {
         )
     }
 
-    /// Loads the raw contents of a file, fetching it from the remote server if
-    /// the project is not local.
+    /// Loads the raw contents of a file, fetching it from the remote server or the
+    /// host if the project is not local.
     pub fn load_binary_file(
         &mut self,
         project_path: &ProjectPath,
@@ -3362,11 +3369,6 @@ impl Project {
                 worktree.load_binary_file(&project_path.path, cx)
             });
             return cx.background_spawn(async move { Ok(load_file.await?.content) });
-        }
-        if self.is_via_collab() {
-            return Task::ready(Err(anyhow!(
-                "Opening binary files is not supported in shared projects"
-            )));
         }
 
         let (sender, receiver) = oneshot::channel();
@@ -3389,14 +3391,24 @@ impl Project {
         destination: DownloadDestination,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let Some(remote_client) = &self.remote_client else {
+        let proto_client: AnyProtoClient = if self.is_via_collab() {
+            if self.is_disconnected(cx) {
+                return Task::ready(Err(anyhow!(ErrorCode::Disconnected)));
+            }
+            self.collab_client.clone().into()
+        } else if let Some(remote_client) = &self.remote_client {
+            remote_client.read(cx).proto_client()
+        } else {
             return Task::ready(Err(anyhow!("not a remote project")));
         };
 
-        let proto_client = remote_client.read(cx).proto_client();
         // For SSH remote projects, use REMOTE_SERVER_PROJECT_ID instead of remote_id()
         // because SSH projects have client_state: Local but still need to communicate with remote server
-        let project_id = self.remote_id().unwrap_or(REMOTE_SERVER_PROJECT_ID);
+        let project_id = if self.is_via_collab() {
+            self.remote_id().unwrap_or(REMOTE_SERVER_PROJECT_ID)
+        } else {
+            REMOTE_SERVER_PROJECT_ID
+        };
         let downloading_files = self.downloading_files.clone();
 
         static NEXT_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -6468,6 +6480,20 @@ impl Project {
         envelope: TypedEnvelope<proto::CreateImageForPeer>,
         mut cx: AsyncApp,
     ) -> Result<()> {
+        if this.read_with(&cx, |this, _| this.is_via_collab()) {
+            use proto::create_image_for_peer::Variant;
+
+            // The host sends the files we download this way, see
+            // `handle_download_file_by_path`.
+            let update = match envelope.payload.variant {
+                Some(Variant::State(state)) => DownloadUpdate::Size(state.id, state.content_size),
+                Some(Variant::Chunk(chunk)) => DownloadUpdate::Chunk(chunk.image_id, chunk.data),
+                None => return Ok(()),
+            };
+            Self::update_download(this, update, &mut cx).await;
+            return Ok(());
+        }
+
         this.update(&mut cx, |this, cx| {
             this.image_store.update(cx, |image_store, cx| {
                 image_store.handle_create_image_for_peer(envelope, cx)
@@ -6482,45 +6508,97 @@ impl Project {
     ) -> Result<()> {
         use proto::create_file_for_peer::Variant;
 
-        let downloading_files = this.update(&mut cx, |this, _| this.downloading_files.clone());
-
-        let (file_id, is_complete) = match envelope.payload.variant {
-            Some(Variant::State(state)) => {
-                let mut files = downloading_files.lock();
-                let Some(file) = files.get_mut(&state.id) else {
-                    log::warn!("received state for unknown file download {}", state.id);
-                    return Ok(());
-                };
-                file.total_size = state.content_size;
-                // No chunks will arrive for an empty file.
-                (state.id, state.content_size == 0)
-            }
-            Some(Variant::Chunk(chunk)) => {
-                let mut files = downloading_files.lock();
-                let Some(file) = files.get_mut(&chunk.file_id) else {
-                    log::warn!("received chunk for unknown file download {}", chunk.file_id);
-                    return Ok(());
-                };
-                file.chunks.extend_from_slice(&chunk.data);
-                (
-                    chunk.file_id,
-                    file.total_size > 0 && file.chunks.len() as u64 >= file.total_size,
-                )
-            }
+        let update = match envelope.payload.variant {
+            Some(Variant::State(state)) => DownloadUpdate::Size(state.id, state.content_size),
+            Some(Variant::Chunk(chunk)) => DownloadUpdate::Chunk(chunk.file_id, chunk.data),
             None => {
                 log::warn!("received a file download message without a variant");
                 return Ok(());
             }
         };
-
-        if is_complete {
-            let file = downloading_files.lock().remove(&file_id);
-            if let Some(file) = file {
-                file.destination.write(file.chunks).await;
-            }
-        }
-
+        Self::update_download(this, update, &mut cx).await;
         Ok(())
+    }
+
+    async fn update_download(this: Entity<Self>, update: DownloadUpdate, cx: &mut AsyncApp) {
+        let downloading_files = this.read_with(cx, |this, _| this.downloading_files.clone());
+        let completed_file = {
+            let mut files = downloading_files.lock();
+            let (DownloadUpdate::Size(file_id, _) | DownloadUpdate::Chunk(file_id, _)) = update;
+            let Some(file) = files.get_mut(&file_id) else {
+                log::warn!("received data for unknown file download {file_id}");
+                return;
+            };
+            let is_complete = match update {
+                DownloadUpdate::Size(_, size) => {
+                    file.total_size = size;
+                    // No chunks will arrive for an empty file.
+                    size == 0
+                }
+                DownloadUpdate::Chunk(_, data) => {
+                    file.chunks.extend_from_slice(&data);
+                    file.total_size > 0 && file.chunks.len() as u64 >= file.total_size
+                }
+            };
+            is_complete.then(|| files.remove(&file_id)).flatten()
+        };
+        if let Some(file) = completed_file {
+            file.destination.write(file.chunks).await;
+        }
+    }
+
+    /// Sends a file to a guest of a shared project.
+    async fn handle_download_file_by_path(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::DownloadFileByPath>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::DownloadFileResponse> {
+        use proto::create_image_for_peer::Variant;
+
+        const CHUNK_SIZE: usize = 1024 * 1024;
+
+        let peer_id = envelope.original_sender_id()?;
+        let project_id = envelope.payload.project_id;
+        let file_id = envelope.payload.file_id;
+        let project_path = ProjectPath {
+            worktree_id: WorktreeId::from_proto(envelope.payload.worktree_id),
+            path: RelPath::from_unix_str(&envelope.payload.path)?.into(),
+        };
+        let (load_file, client) = this.update(&mut cx, |this, cx| {
+            let is_shared = this
+                .entry_for_path(&project_path, cx)
+                .is_some_and(|entry| !entry.is_private);
+            anyhow::ensure!(is_shared, ErrorCode::UnsharedItem);
+            anyhow::Ok((
+                this.load_binary_file(&project_path, cx),
+                this.collab_client.clone(),
+            ))
+        })?;
+        let content = load_file.await?;
+
+        // The collaboration server only forwards `CreateImageForPeer`, not
+        // `CreateFileForPeer`. Guests can't open images through the image store,
+        // so the message is unambiguous for them.
+        let send = |variant| {
+            client.send(proto::CreateImageForPeer {
+                project_id,
+                peer_id: Some(peer_id),
+                variant: Some(variant),
+            })
+        };
+        send(Variant::State(proto::ImageState {
+            id: file_id,
+            file: None,
+            content_size: content.len() as u64,
+            format: String::new(),
+        }))?;
+        for chunk in content.chunks(CHUNK_SIZE) {
+            send(Variant::Chunk(proto::ImageChunk {
+                image_id: file_id,
+                data: chunk.to_vec(),
+            }))?;
+        }
+        Ok(proto::DownloadFileResponse { file_id })
     }
 
     fn synchronize_remote_buffers(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {

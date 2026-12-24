@@ -1,11 +1,12 @@
 use std::{
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, OnceLock},
     time::Duration,
 };
 
 use anyhow::{Context as _, Result, anyhow};
 use collections::HashMap;
-use gpui::{ImageFrame, RenderImage, Size, size};
+use crashes::catch_panic;
+use gpui::{Bounds, ImageFrame, Point, RenderImage, Size, size};
 use hayro::{
     RenderCache, RenderSettings,
     hayro_interpret::{
@@ -17,11 +18,14 @@ use hayro::{
     hayro_syntax::{DecryptionError, LoadPdfError, Pdf},
     kurbo::Affine,
     vello_cpu::{
-        PixmapMut, RasterizerSettings, RenderContext, Resources, TargetInit,
+        self, PixmapMut, RasterizerSettings, RenderContext, Resources, TargetInit,
         color::palette::css::WHITE,
     },
 };
 use parking_lot::Mutex;
+use util::ResultExt as _;
+
+use crate::page_content::PageContent;
 
 /// Malformed page boxes can claim near-infinite dimensions, which would break
 /// layout arithmetic.
@@ -30,18 +34,32 @@ const MAX_PAGE_DIMENSION: f32 = 100_000.0;
 pub struct PdfDocument {
     pdf: Pdf,
     page_sizes: Vec<Size<f32>>,
+    page_contents: Vec<OnceLock<Arc<PageContent>>>,
     interpreter_settings: InterpreterSettings,
 }
 
+pub enum ParsedPdf {
+    Document(PdfDocument),
+    PasswordRequired,
+}
+
 impl PdfDocument {
-    pub fn parse(bytes: Vec<u8>) -> Result<Self> {
-        let pdf = Pdf::new(bytes).map_err(|error| match error {
-            LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
-                anyhow!("Password-protected PDFs are not supported")
+    pub fn parse(bytes: Vec<u8>, password: Option<&str>) -> Result<ParsedPdf> {
+        catch_panic(|| Self::parse_unprotected(bytes, password))
+            .map_err(|message| anyhow!("The PDF could not be read: {message}"))?
+    }
+
+    fn parse_unprotected(bytes: Vec<u8>, password: Option<&str>) -> Result<ParsedPdf> {
+        let pdf = match Pdf::new_with_password(bytes, password.unwrap_or_default()) {
+            Ok(pdf) => pdf,
+            Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected)) => {
+                return Ok(ParsedPdf::PasswordRequired);
             }
-            LoadPdfError::Decryption(error) => anyhow!("Could not decrypt the PDF: {error}"),
-            LoadPdfError::Invalid => anyhow!("The file is not a valid PDF"),
-        })?;
+            Err(LoadPdfError::Decryption(error)) => {
+                return Err(anyhow!("Could not decrypt the PDF: {error}"));
+            }
+            Err(LoadPdfError::Invalid) => return Err(anyhow!("The file is not a valid PDF")),
+        };
         let page_sizes = pdf
             .pages()
             .iter()
@@ -55,8 +73,9 @@ impl PdfDocument {
             .collect::<Vec<_>>();
         anyhow::ensure!(!page_sizes.is_empty(), "The PDF has no pages");
 
-        Ok(Self {
+        Ok(ParsedPdf::Document(Self {
             pdf,
+            page_contents: page_sizes.iter().map(|_| OnceLock::new()).collect(),
             page_sizes,
             interpreter_settings: InterpreterSettings {
                 font_resolver: Arc::new({
@@ -70,7 +89,7 @@ impl PdfDocument {
                 }),
                 ..Default::default()
             },
-        })
+        }))
     }
 
     /// The size of each page in points (1/72 of an inch).
@@ -78,8 +97,55 @@ impl PdfDocument {
         &self.page_sizes
     }
 
-    /// Rasterizes a page to a bitmap of exactly the given size.
-    pub fn render_page(&self, page_index: usize, bitmap_size: Size<u16>) -> Result<RenderImage> {
+    /// The text and links of a page, if they were already extracted.
+    pub fn loaded_page_content(&self, page_index: usize) -> Option<&Arc<PageContent>> {
+        self.page_contents.get(page_index)?.get()
+    }
+
+    /// Extracts the text and links of a page, which can take a while.
+    pub fn page_content(&self, page_index: usize) -> Arc<PageContent> {
+        let (Some(page_content), Some(page), Some(page_size)) = (
+            self.page_contents.get(page_index),
+            self.pdf.pages().get(page_index),
+            self.page_sizes.get(page_index),
+        ) else {
+            return Arc::default();
+        };
+        page_content
+            .get_or_init(|| {
+                let content = catch_panic(|| {
+                    PageContent::extract(&self.pdf, page, *page_size, &self.interpreter_settings)
+                })
+                .map_err(|message| {
+                    anyhow!(
+                        "extracting text of page {} panicked: {message}",
+                        page_index + 1
+                    )
+                })
+                .log_err();
+                Arc::new(content.unwrap_or_default())
+            })
+            .clone()
+    }
+
+    /// Rasterizes the given region of a page whose entire bitmap would have the
+    /// given size.
+    pub fn render_page(
+        &self,
+        page_index: usize,
+        page_bitmap_size: Size<u32>,
+        region: Bounds<u32>,
+    ) -> Result<RenderImage> {
+        catch_panic(|| self.render_page_unprotected(page_index, page_bitmap_size, region))
+            .map_err(|message| anyhow!("rendering panicked: {message}"))?
+    }
+
+    fn render_page_unprotected(
+        &self,
+        page_index: usize,
+        page_bitmap_size: Size<u32>,
+        region: Bounds<u32>,
+    ) -> Result<RenderImage> {
         let page = self
             .pdf
             .pages()
@@ -89,13 +155,25 @@ impl PdfDocument {
             .page_sizes
             .get(page_index)
             .context("page index out of range")?;
-        let Size { width, height } = bitmap_size;
+        let width = u16::try_from(region.size.width)?;
+        let height = u16::try_from(region.size.height)?;
+        let Point { x: left, y: top } = region.origin;
 
-        let transform = Affine::scale_non_uniform(
-            f64::from(width) / f64::from(page_size.width),
-            f64::from(height) / f64::from(page_size.height),
-        ) * page.initial_transform(true).to_kurbo();
-        let mut context = RenderContext::new(width, height);
+        let transform = Affine::translate((-f64::from(left), -f64::from(top)))
+            * Affine::scale_non_uniform(
+                f64::from(page_bitmap_size.width) / f64::from(page_size.width),
+                f64::from(page_bitmap_size.height) / f64::from(page_size.height),
+            )
+            * page.initial_transform(true).to_kurbo();
+        // Panics can only be caught if everything happens on this thread.
+        let mut context = RenderContext::new_with(
+            width,
+            height,
+            vello_cpu::RenderSettings {
+                num_threads: 0,
+                ..Default::default()
+            },
+        );
         hayro::render_into(
             page,
             &RenderCache::new(),

@@ -1703,6 +1703,9 @@
       "cmd-down": "pdf_viewer::ScrollToBottom",
       "left": "pdf_viewer::PreviousPage",
       "right": "pdf_viewer::NextPage",
+      "cmd-c": "editor::Copy",
+      "cmd-a": "editor::SelectAll",
+      "cmd-f": "buffer_search::Deploy",
     },
   },
   {

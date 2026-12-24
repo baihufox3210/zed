@@ -1,3 +1,4 @@
+mod page_content;
 mod page_layout;
 mod pdf_document;
 
@@ -12,22 +13,27 @@ use anyhow::{Context as _, Result, anyhow};
 use collections::HashMap;
 use editor::{
     Editor, EditorEvent, EditorSettings, EditorSettingsScrollbarProxy, RevealInFileManager,
-    actions::SelectAll, items::entry_git_aware_label_color,
+    actions::{Copy, SelectAll},
+    items::entry_git_aware_label_color,
 };
 use file_icons::FileIcons;
 use fs::MTime;
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, ClickEvent, Context, Element, ElementId, Entity,
-    EventEmitter, FocusHandle, Focusable, Font, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, ObjectFit, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
-    ScrollHandle, Size, Style, Subscription, Task, WeakEntity, Window, actions, div, img, point,
-    px, size,
+    AnyElement, App, AvailableSpace, Bounds, ClickEvent, ClipboardItem, Context, DispatchPhase,
+    Element, ElementId, Entity, EventEmitter, FocusHandle, Focusable, Font, GlobalElementId, Hsla,
+    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta,
+    ScrollEvent, ScrollHandle, Size, Style, Subscription, Task, WeakEntity, Window, actions, div,
+    img, point, px, size,
 };
-use page_layout::{PAGE_MARGIN, PageLayout, Zoom};
-use pdf_document::PdfDocument;
+use page_content::LinkTarget;
+use page_layout::{DetailRegion, DocumentPosition, PAGE_MARGIN, PageLayout, Zoom};
+use pdf_document::{ParsedPdf, PdfDocument};
 use persistence::PdfViewerDb;
-use project::{Project, ProjectEntryId, ProjectPath, Worktree, git_store::GitStoreEvent};
-use settings::Settings;
+use project::{
+    Project, ProjectEntryId, ProjectPath, Worktree, git_store::GitStoreEvent, search::SearchQuery,
+};
+use settings::{SeedQuerySetting, Settings};
 use theme_settings::ThemeSettings;
 use ui::{ScrollAxes, Scrollbars, Tooltip, WithScrollbar as _, prelude::*};
 use util::{ResultExt as _, paths::PathExt as _};
@@ -38,6 +44,9 @@ use workspace::{
     item::{
         HighlightedText, Item, ItemBufferKind, ItemEvent, ItemHandle, ProjectItem,
         SerializableItem, TabContentParams,
+    },
+    searchable::{
+        Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem, SearchableItemHandle,
     },
 };
 
@@ -75,6 +84,10 @@ const ZOOM_STEP: f32 = 1.1;
 const SCROLL_LINE_HEIGHT: Pixels = px(48.0);
 /// Pages that are only passed by while scrolling or zooming aren't worth rendering.
 const RENDER_DEBOUNCE: Duration = Duration::from_millis(50);
+/// How much of the surroundings of the viewport is rendered along with it for
+/// pages that are too large to be rendered at once, relative to its size.
+const DETAIL_OVERSCAN: f32 = 0.25;
+const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(16);
 
 pub fn init(cx: &mut App) {
     workspace::register_project_item::<PdfView>(cx);
@@ -93,8 +106,11 @@ pub struct PdfItem {
     entry_id: Option<ProjectEntryId>,
     mtime: Option<MTime>,
     is_deleted: bool,
-    document: Arc<PdfDocument>,
+    /// `None` until the password was entered if the document is protected.
+    document: Option<Arc<PdfDocument>>,
     document_version: usize,
+    /// Only kept in memory, to reload the document when the file changes.
+    password: Option<String>,
     reload_task: Option<Task<()>>,
     _worktree_subscription: Subscription,
 }
@@ -120,7 +136,7 @@ impl PdfItem {
             .read(cx)
             .entry_for_path(&project_path.path)
             .and_then(|entry| entry.mtime);
-        let load_document = Self::load_document(project, &project_path, cx);
+        let load_document = Self::load_document(project, &project_path, None, cx);
         let project = project.downgrade();
         cx.spawn(async move |cx| {
             let document = load_document.await?;
@@ -134,6 +150,7 @@ impl PdfItem {
                     is_deleted: false,
                     document,
                     document_version: 0,
+                    password: None,
                     reload_task: None,
                     _worktree_subscription: cx.subscribe(
                         &worktree,
@@ -155,11 +172,44 @@ impl PdfItem {
     fn load_document(
         project: &Entity<Project>,
         project_path: &ProjectPath,
+        password: Option<String>,
         cx: &mut App,
-    ) -> Task<Result<Arc<PdfDocument>>> {
+    ) -> Task<Result<Option<Arc<PdfDocument>>>> {
         let load_file =
             project.update(cx, |project, cx| project.load_binary_file(project_path, cx));
-        cx.background_spawn(async move { Ok(Arc::new(PdfDocument::parse(load_file.await?)?)) })
+        cx.background_spawn(async move {
+            Ok(
+                match PdfDocument::parse(load_file.await?, password.as_deref())? {
+                    ParsedPdf::Document(document) => Some(Arc::new(document)),
+                    ParsedPdf::PasswordRequired => None,
+                },
+            )
+        })
+    }
+
+    fn set_document(&mut self, document: Arc<PdfDocument>, cx: &mut Context<Self>) {
+        self.document = Some(document);
+        self.document_version += 1;
+        cx.emit(PdfItemEvent::Reloaded);
+    }
+
+    /// Returns whether the password was correct.
+    fn unlock(&mut self, password: String, cx: &mut Context<Self>) -> Task<Result<bool>> {
+        let Some(project) = self.project.upgrade() else {
+            return Task::ready(Err(anyhow!("the project was closed")));
+        };
+        let load_document =
+            Self::load_document(&project, &self.project_path, Some(password.clone()), cx);
+        cx.spawn(async move |this, cx| {
+            let Some(document) = load_document.await? else {
+                return Ok(false);
+            };
+            this.update(cx, |this, cx| {
+                this.password = Some(password);
+                this.set_document(document, cx);
+            })?;
+            Ok(true)
+        })
     }
 
     fn sync_with_worktree(&mut self, worktree: &Entity<Worktree>, cx: &mut Context<Self>) {
@@ -197,7 +247,8 @@ impl PdfItem {
         let Some(project) = self.project.upgrade() else {
             return;
         };
-        let load_document = Self::load_document(&project, &self.project_path, cx);
+        let load_document =
+            Self::load_document(&project, &self.project_path, self.password.clone(), cx);
         self.reload_task = Some(cx.spawn(async move |this, cx| {
             // Tools that generate PDFs may write them in several steps, so it's
             // expected that this fails until the last one. The previous document
@@ -205,12 +256,12 @@ impl PdfItem {
             let Some(document) = load_document.await.context("reloading PDF").log_err() else {
                 return;
             };
-            this.update(cx, |this, cx| {
-                this.document = document;
-                this.document_version += 1;
-                cx.emit(PdfItemEvent::Reloaded);
-            })
-            .log_err();
+            let Some(document) = document else {
+                log::warn!("not reloading PDF, because its password changed");
+                return;
+            };
+            this.update(cx, |this, cx| this.set_document(document, cx))
+                .log_err();
         }));
     }
 
@@ -277,18 +328,58 @@ impl project::ProjectItem for PdfItem {
     }
 }
 
-/// Identifies what the bitmap of a page was, or is being, rendered from.
+/// Identifies what a bitmap was, or is being, rendered from.
 #[derive(Clone, Copy, PartialEq)]
 struct RenderKey {
     document_version: usize,
-    bitmap_size: Size<u16>,
+    region: DetailRegion,
 }
 
 struct PageRender {
     key: RenderKey,
-    /// The most recent bitmap, which is outdated while the task is running.
-    image: Option<Arc<RenderImage>>,
+    /// The most recent bitmap and the region that it covers, which are outdated
+    /// while the task is running.
+    image: Option<(DetailRegion, Arc<RenderImage>)>,
+    has_failed: bool,
     _task: Task<()>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RenderLayer {
+    Page,
+    /// The visible part of a page whose bitmap has a reduced resolution.
+    Detail,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TextPosition {
+    page_index: usize,
+    offset: usize,
+}
+
+struct TextSelection {
+    /// What was initially selected, which can be an entire word or line.
+    anchor: Range<TextPosition>,
+    head: TextPosition,
+}
+
+impl TextSelection {
+    fn range(&self) -> Range<TextPosition> {
+        self.anchor.start.min(self.head)..self.anchor.end.max(self.head)
+    }
+}
+
+struct PasswordPrompt {
+    editor: Entity<Editor>,
+    error: Option<SharedString>,
+    unlock_task: Option<Task<()>>,
+}
+
+/// What is restored when Zed is reopened.
+#[derive(Clone, Copy, PartialEq)]
+struct ViewState {
+    position: DocumentPosition,
+    zoom: Zoom,
 }
 
 pub struct PdfView {
@@ -301,29 +392,65 @@ pub struct PdfView {
     zoom_anchor: Option<Point<Pixels>>,
     layout: Option<PageLayout>,
     page_renders: HashMap<usize, PageRender>,
+    detail_renders: HashMap<usize, PageRender>,
+    password_prompt: Option<PasswordPrompt>,
+    /// Where to scroll to once the document is available.
+    pending_position: Option<DocumentPosition>,
+    last_state: Option<ViewState>,
+    selection: Option<TextSelection>,
+    is_selecting: bool,
+    mouse_position: Point<Pixels>,
+    autoscroll_task: Option<Task<()>>,
+    search_matches: Vec<Range<TextPosition>>,
+    active_match: Option<Range<TextPosition>>,
     _subscriptions: [Subscription; 2],
 }
 
 pub enum PdfViewEvent {
     TitleChanged,
+    StateChanged,
 }
 
 impl EventEmitter<PdfViewEvent> for PdfView {}
+impl EventEmitter<SearchEvent> for PdfView {}
 
 impl PdfView {
-    fn new(pdf_item: Entity<PdfItem>, project: Entity<Project>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        pdf_item: Entity<PdfItem>,
+        project: Entity<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let git_store = project.read(cx).git_store().clone();
         let subscriptions = [
-            cx.subscribe(&pdf_item, |_, _, event, cx| match event {
-                PdfItemEvent::FileChanged => cx.emit(PdfViewEvent::TitleChanged),
-                PdfItemEvent::Reloaded => cx.notify(),
-            }),
+            cx.subscribe_in(
+                &pdf_item,
+                window,
+                |this, _, event, window, cx| match event {
+                    PdfItemEvent::FileChanged => cx.emit(PdfViewEvent::TitleChanged),
+                    PdfItemEvent::Reloaded => this.handle_reload(window, cx),
+                },
+            ),
             cx.subscribe(&git_store, |_, _, event, cx| {
                 if matches!(event, GitStoreEvent::DiffBaseChanged(_)) {
                     cx.emit(PdfViewEvent::TitleChanged);
                 }
             }),
         ];
+        let password_prompt = pdf_item
+            .read(cx)
+            .document
+            .is_none()
+            .then(|| PasswordPrompt {
+                editor: cx.new(|cx| {
+                    let mut editor = Editor::single_line(window, cx);
+                    editor.set_masked(true, cx);
+                    editor.set_placeholder_text("Password", window, cx);
+                    editor
+                }),
+                error: None,
+                unlock_task: None,
+            });
 
         Self {
             pdf_item,
@@ -334,12 +461,72 @@ impl PdfView {
             zoom_anchor: None,
             layout: None,
             page_renders: HashMap::default(),
+            detail_renders: HashMap::default(),
+            password_prompt,
+            pending_position: None,
+            last_state: None,
+            selection: None,
+            is_selecting: false,
+            mouse_position: Point::default(),
+            autoscroll_task: None,
+            search_matches: Vec::new(),
+            active_match: None,
             _subscriptions: subscriptions,
         }
     }
 
+    fn handle_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(password_prompt) = self.password_prompt.take()
+            && password_prompt
+                .editor
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        {
+            self.focus_handle.focus(window, cx);
+        }
+        // These refer to the text of the previous document.
+        self.selection = None;
+        self.is_selecting = false;
+        self.search_matches.clear();
+        self.active_match = None;
+        cx.emit(SearchEvent::MatchesInvalidated);
+        cx.notify();
+    }
+
+    fn submit_password(&mut self, cx: &mut Context<Self>) {
+        let Some(password_prompt) = &mut self.password_prompt else {
+            return;
+        };
+        let password = password_prompt.editor.read(cx).text(cx);
+        let unlock = self
+            .pdf_item
+            .update(cx, |pdf_item, cx| pdf_item.unlock(password, cx));
+        password_prompt.error = None;
+        password_prompt.unlock_task = Some(cx.spawn(async move |this, cx| {
+            let error = match unlock.await {
+                Ok(true) => return,
+                Ok(false) => "Incorrect password".into(),
+                Err(error) => format!("{error:#}").into(),
+            };
+            this.update(cx, |this, cx| {
+                if let Some(password_prompt) = &mut this.password_prompt {
+                    password_prompt.error = Some(error);
+                    password_prompt.unlock_task = None;
+                    cx.notify();
+                }
+            })
+            .log_err();
+        }));
+        cx.notify();
+    }
+
+    fn document(&self, cx: &App) -> Option<Arc<PdfDocument>> {
+        self.pdf_item.read(cx).document.clone()
+    }
+
     fn page_count(&self, cx: &App) -> usize {
-        self.pdf_item.read(cx).document.page_sizes().len()
+        self.document(cx)
+            .map_or(0, |document| document.page_sizes().len())
     }
 
     fn current_page(&self) -> usize {
@@ -462,6 +649,260 @@ impl PdfView {
         }
     }
 
+    fn viewport(&self) -> Bounds<Pixels> {
+        Bounds::new(
+            -self.scroll_handle.offset(),
+            self.scroll_handle.bounds().size,
+        )
+    }
+
+    /// The bounds of a page and the factor by which its points are scaled.
+    fn page_placement(&self, page_index: usize, cx: &App) -> Option<(Bounds<Pixels>, f32)> {
+        let page = *self.layout.as_ref()?.pages.get(page_index)?;
+        let page_size = *self.document(cx)?.page_sizes().get(page_index)?;
+        Some((page, f32::from(page.size.width) / page_size.width))
+    }
+
+    /// Finds the page closest to a location in the window, and the corresponding
+    /// location within that page.
+    fn page_location_at(&self, location: Point<Pixels>, cx: &App) -> Option<(usize, Point<f32>)> {
+        let location = location - self.scroll_handle.bounds().origin - self.scroll_handle.offset();
+        let page_index = self.layout.as_ref()?.position_at(location)?.page_index;
+        let (page, scale) = self.page_placement(page_index, cx)?;
+        let location = location - page.origin;
+        Some((
+            page_index,
+            point(f32::from(location.x) / scale, f32::from(location.y) / scale),
+        ))
+    }
+
+    fn text_position_at(&self, location: Point<Pixels>, cx: &App) -> Option<TextPosition> {
+        let (page_index, location) = self.page_location_at(location, cx)?;
+        let offset = self
+            .document(cx)?
+            .loaded_page_content(page_index)
+            .and_then(|content| content.offset_at(location))
+            .unwrap_or(0);
+        Some(TextPosition { page_index, offset })
+    }
+
+    fn handle_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+        let Some(head) = self.text_position_at(event.position, cx) else {
+            self.selection = None;
+            return;
+        };
+        self.is_selecting = true;
+        self.mouse_position = event.position;
+        if event.modifiers.shift
+            && let Some(selection) = &mut self.selection
+        {
+            selection.head = head;
+            return;
+        }
+
+        let selected_offsets = self
+            .page_location_at(event.position, cx)
+            .zip(self.document(cx))
+            .and_then(|((page_index, location), document)| {
+                let content = document.loaded_page_content(page_index)?;
+                match event.click_count {
+                    0 | 1 => None,
+                    2 => content.word_at(location),
+                    _ => content.line_at(location),
+                }
+            })
+            .unwrap_or(head.offset..head.offset);
+        let position = |offset| TextPosition { offset, ..head };
+        self.selection = Some(TextSelection {
+            anchor: position(selected_offsets.start)..position(selected_offsets.end),
+            head: position(selected_offsets.end),
+        });
+    }
+
+    fn handle_selection_drag(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.finish_selection(cx);
+            return;
+        }
+        self.mouse_position = event.position;
+        self.extend_selection(cx);
+
+        let bounds = self.scroll_handle.bounds();
+        if bounds.contains(&event.position) {
+            self.autoscroll_task = None;
+        } else if self.autoscroll_task.is_none() {
+            self.autoscroll_task = Some(cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(AUTOSCROLL_INTERVAL).await;
+                    if this.update(cx, |this, cx| this.autoscroll(cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    fn extend_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(head) = self.text_position_at(self.mouse_position, cx)
+            && let Some(selection) = &mut self.selection
+        {
+            selection.head = head;
+            cx.notify();
+        }
+    }
+
+    /// Scrolls towards the mouse while it is outside of the view.
+    fn autoscroll(&mut self, cx: &mut Context<Self>) {
+        const MAX_DISTANCE: Pixels = px(60.0);
+
+        let bounds = self.scroll_handle.bounds();
+        let distance_outside = |position: Pixels, start: Pixels, end: Pixels| {
+            let distance = (position - end).max(px(0.0)) - (start - position).max(px(0.0));
+            (distance / 3.0).clamp(-MAX_DISTANCE, MAX_DISTANCE)
+        };
+        let distance = point(
+            distance_outside(self.mouse_position.x, bounds.left(), bounds.right()),
+            distance_outside(self.mouse_position.y, bounds.top(), bounds.bottom()),
+        );
+        self.scroll_to(self.viewport().origin + distance, cx);
+        self.extend_selection(cx);
+    }
+
+    fn finish_selection(&mut self, cx: &mut Context<Self>) {
+        self.is_selecting = false;
+        self.autoscroll_task = None;
+        cx.notify();
+    }
+
+    fn selected_range(&self) -> Option<Range<TextPosition>> {
+        let range = self.selection.as_ref()?.range();
+        (range.start < range.end).then_some(range)
+    }
+
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(last_page) = self.page_count(cx).checked_sub(1) else {
+            return;
+        };
+        let start = TextPosition {
+            page_index: 0,
+            offset: 0,
+        };
+        self.selection = Some(TextSelection {
+            anchor: start..start,
+            head: TextPosition {
+                page_index: last_page,
+                offset: usize::MAX,
+            },
+        });
+        cx.notify();
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        let (Some(range), Some(document)) = (self.selected_range(), self.document(cx)) else {
+            return;
+        };
+        let text = cx.background_spawn(async move {
+            (range.start.page_index..=range.end.page_index)
+                .filter_map(|page_index| {
+                    let offsets = offsets_in_page(&range, page_index)?;
+                    let content = document.page_content(page_index);
+                    Some(content.text_in_range(offsets).to_string())
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        cx.spawn(async move |_, cx| {
+            let text = text.await;
+            if !text.is_empty() {
+                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+            }
+        })
+        .detach();
+    }
+
+    /// Scrolls such that the location is in the top left corner, if possible.
+    fn scroll_to(&mut self, location: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(layout) = &self.layout else {
+            return;
+        };
+        let viewport_size = self.scroll_handle.bounds().size;
+        let clamp = |position: Pixels, content: Pixels, viewport: Pixels| {
+            position.min(content - viewport).max(px(0.0))
+        };
+        self.scroll_handle.set_offset(-point(
+            clamp(location.x, layout.size.width, viewport_size.width),
+            clamp(location.y, layout.size.height, viewport_size.height),
+        ));
+        cx.notify();
+    }
+
+    fn scroll_to_text(&mut self, range: &Range<TextPosition>, cx: &mut Context<Self>) {
+        let page_index = range.start.page_index;
+        let Some(text_bounds) = self
+            .document(cx)
+            .zip(offsets_in_page(range, page_index))
+            .and_then(|(document, offsets)| {
+                let content = document.loaded_page_content(page_index)?.clone();
+                content.text_bounds(&offsets).into_iter().next()
+            })
+        else {
+            return;
+        };
+        let Some((page, scale)) = self.page_placement(page_index, cx) else {
+            return;
+        };
+        let text_bounds = scale_bounds(text_bounds, scale) + page.origin;
+
+        let viewport = self.viewport();
+        let mut location = viewport.origin;
+        if text_bounds.top() < viewport.top() || text_bounds.bottom() > viewport.bottom() {
+            location.y = text_bounds.top() - viewport.size.height / 3.0;
+        }
+        if text_bounds.left() < viewport.left() || text_bounds.right() > viewport.right() {
+            location.x = text_bounds.left() - viewport.size.width / 3.0;
+        }
+        self.scroll_to(location, cx);
+    }
+
+    fn follow_link(&mut self, target: &LinkTarget, cx: &mut Context<Self>) {
+        // Releasing the mouse after selecting text isn't a click on the link.
+        if self.selected_range().is_some() {
+            return;
+        }
+        match target {
+            LinkTarget::Url(url) => {
+                if is_safe_url(url) {
+                    cx.open_url(url);
+                } else {
+                    log::warn!("not opening link in PDF with an unsupported scheme: {url}");
+                }
+            }
+            LinkTarget::Page { page_index, top } => {
+                if let Some(top) = top
+                    && let Some((page, scale)) = self.page_placement(*page_index, cx)
+                {
+                    let top = px(top * scale).clamp(px(0.0), page.size.height);
+                    let left = self.viewport().left();
+                    self.scroll_to(point(left, page.top() + top), cx);
+                } else {
+                    self.go_to_page(*page_index, cx);
+                }
+            }
+        }
+    }
+
     fn handle_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !event.modifiers.control && !event.modifiers.platform {
             return;
@@ -493,8 +934,11 @@ impl PdfView {
             .zoom_anchor
             .take()
             .unwrap_or(point(viewport_size.width / 2.0, px(0.0)));
+        let Some(document) = self.document(cx) else {
+            return;
+        };
         let layout = PageLayout::new(
-            self.pdf_item.read(cx).document.page_sizes(),
+            document.page_sizes(),
             self.zoom,
             viewport_size,
             scale_factor,
@@ -504,6 +948,13 @@ impl PdfView {
         }
 
         if let Some(location) = self
+            .pending_position
+            .take()
+            .and_then(|position| layout.location_of(position))
+        {
+            let left = (layout.size.width - viewport_size.width) / 2.0;
+            self.scroll_handle.set_offset(-point(left, location.y));
+        } else if let Some(location) = self
             .layout
             .as_ref()
             .and_then(|previous_layout| {
@@ -523,70 +974,151 @@ impl PdfView {
         });
     }
 
-    fn update_page_renders(
+    fn update_renders(
         &mut self,
         visible_pages: Range<usize>,
         nearby_pages: Range<usize>,
+        viewport: Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
         self.page_renders
             .retain(|page_index, _| nearby_pages.contains(page_index));
+        self.detail_renders
+            .retain(|page_index, _| visible_pages.contains(page_index));
 
-        let Some(layout) = &self.layout else {
-            return;
-        };
         let pdf_item = self.pdf_item.read(cx);
         let document_version = pdf_item.document_version;
-        let document = pdf_item.document.clone();
+        let (Some(layout), Some(document)) = (&self.layout, pdf_item.document.clone()) else {
+            return;
+        };
+
         let hidden_pages = nearby_pages.filter(|page_index| !visible_pages.contains(page_index));
         for page_index in visible_pages.clone().chain(hidden_pages) {
-            let Some(bitmap_size) = layout.bitmap_size(page_index) else {
+            let Some(page_size) = layout.bitmap_size(page_index) else {
                 continue;
             };
             let key = RenderKey {
                 document_version,
-                bitmap_size,
+                region: DetailRegion {
+                    page_size,
+                    bounds: Bounds::new(Point::default(), page_size),
+                },
             };
             let previous = self.page_renders.get(&page_index);
-            if previous.is_some_and(|page_render| page_render.key == key) {
-                continue;
-            }
-            let image = previous.and_then(|page_render| page_render.image.clone());
-            self.page_renders.insert(
-                page_index,
-                PageRender {
+            if previous.is_none_or(|page_render| page_render.key != key) {
+                let image = previous.and_then(|page_render| page_render.image.clone());
+                let page_render = Self::render_page(
+                    document.clone(),
+                    page_index,
                     key,
                     image,
-                    _task: Self::render_page(document.clone(), page_index, bitmap_size, cx),
-                },
+                    RenderLayer::Page,
+                    cx,
+                );
+                self.page_renders.insert(page_index, page_render);
+            }
+        }
+
+        for page_index in visible_pages {
+            let Some((visible_region, region)) = layout
+                .detail_region(page_index, viewport, 0.0)
+                .zip(layout.detail_region(page_index, viewport, DETAIL_OVERSCAN))
+            else {
+                self.detail_renders.remove(&page_index);
+                continue;
+            };
+            let previous = self.detail_renders.get(&page_index);
+            if previous.is_some_and(|detail_render| {
+                detail_render.key.document_version == document_version
+                    && detail_render.key.region.contains(&visible_region)
+            }) {
+                continue;
+            }
+            let key = RenderKey {
+                document_version,
+                region,
+            };
+            let image = previous.and_then(|detail_render| detail_render.image.clone());
+            let detail_render = Self::render_page(
+                document.clone(),
+                page_index,
+                key,
+                image,
+                RenderLayer::Detail,
+                cx,
             );
+            self.detail_renders.insert(page_index, detail_render);
         }
     }
 
     fn render_page(
         document: Arc<PdfDocument>,
         page_index: usize,
-        bitmap_size: Size<u16>,
+        key: RenderKey,
+        previous_image: Option<(DetailRegion, Arc<RenderImage>)>,
+        layer: RenderLayer,
         cx: &mut Context<Self>,
-    ) -> Task<()> {
-        cx.spawn(async move |this, cx| {
+    ) -> PageRender {
+        let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RENDER_DEBOUNCE).await;
-            let Some(image) = cx
-                .background_spawn(async move { document.render_page(page_index, bitmap_size) })
+            let image = cx
+                .background_spawn({
+                    let document = document.clone();
+                    async move {
+                        document.render_page(page_index, key.region.page_size, key.region.bounds)
+                    }
+                })
                 .await
                 .with_context(|| format!("rendering page {}", page_index + 1))
-                .log_err()
-            else {
-                return;
-            };
+                .log_err();
+            let is_content_loaded = document.loaded_page_content(page_index).is_some();
             this.update(cx, |this, cx| {
-                if let Some(page_render) = this.page_renders.get_mut(&page_index) {
-                    page_render.image = Some(Arc::new(image));
+                let renders = match layer {
+                    RenderLayer::Page => &mut this.page_renders,
+                    RenderLayer::Detail => &mut this.detail_renders,
+                };
+                if let Some(page_render) = renders.get_mut(&page_index) {
+                    page_render.has_failed = image.is_none();
+                    page_render.image = image.map(|image| (key.region, Arc::new(image)));
                     cx.notify();
                 }
             })
             .log_err();
-        })
+
+            if !is_content_loaded {
+                cx.background_spawn(async move {
+                    document.page_content(page_index);
+                })
+                .await;
+                this.update(cx, |_, cx| cx.notify()).log_err();
+            }
+        });
+        PageRender {
+            key,
+            image: previous_image,
+            has_failed: false,
+            _task: task,
+        }
+    }
+
+    fn update_state(&mut self, cx: &mut Context<Self>) {
+        let viewport = self.viewport();
+        let top_center = point(viewport.center().x, viewport.top());
+        let Some(position) = self
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.position_at(top_center))
+        else {
+            return;
+        };
+        let state = ViewState {
+            position,
+            zoom: self.zoom,
+        };
+        if self.last_state != Some(state) {
+            self.last_state = Some(state);
+            cx.emit(PdfViewEvent::StateChanged);
+        }
     }
 
     fn render_pages(
@@ -596,53 +1128,31 @@ impl PdfView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.update_layout(viewport_size, window.scale_factor(), cx);
-        let Some(layout) = &self.layout else {
+        let Some((layout, document)) = self.layout.as_ref().zip(self.document(cx)) else {
             return div().into_any_element();
         };
 
         // The scroll container only clamps the offset after its content was built.
         let max_top = layout.size.height - viewport_size.height;
         let top = (-self.scroll_handle.offset().y).clamp(px(0.0), max_top.max(px(0.0)));
+        let max_left = layout.size.width - viewport_size.width;
+        let left = (-self.scroll_handle.offset().x).clamp(px(0.0), max_left.max(px(0.0)));
         let bottom = top + viewport_size.height;
         let visible_pages = layout.pages_between(top, bottom);
         let nearby_pages =
             layout.pages_between(top - viewport_size.height, bottom + viewport_size.height);
         let content_size = layout.size;
-        let page_bounds = nearby_pages
-            .clone()
-            .filter_map(|page_index| Some((page_index, *layout.pages.get(page_index)?)))
-            .collect::<Vec<_>>();
-        self.update_page_renders(visible_pages, nearby_pages, cx);
+        self.update_renders(
+            visible_pages,
+            nearby_pages.clone(),
+            Bounds::new(point(left, top), viewport_size),
+            cx,
+        );
+        self.update_state(cx);
 
-        let border_color = cx.theme().colors().border;
-        let pages = page_bounds.into_iter().map(|(page_index, bounds)| {
-            let image = self
-                .page_renders
-                .get(&page_index)
-                .and_then(|page_render| page_render.image.clone());
-            div()
-                .absolute()
-                .left(bounds.left())
-                .top(bounds.top())
-                .w(bounds.size.width)
-                .h(bounds.size.height)
-                .bg(gpui::white())
-                .child(
-                    // Drawn around the page, since the image has to cover it exactly.
-                    div()
-                        .absolute()
-                        .inset(px(-1.0))
-                        .border_1()
-                        .border_color(border_color),
-                )
-                .children(image.map(|image| {
-                    img(image)
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .object_fit(ObjectFit::Fill)
-                }))
-        });
+        let pages = nearby_pages
+            .filter_map(|page_index| self.render_page_element(&document, page_index, cx))
+            .collect::<Vec<_>>();
 
         div()
             .id("pdf-pages")
@@ -658,10 +1168,204 @@ impl PdfView {
                     // doesn't scroll when zooming.
                     .on_scroll(cx.listener(Self::handle_scroll))
                     .on_pinch(cx.listener(Self::handle_pinch))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
                     .children(pages),
             )
             .into_any_element()
     }
+
+    fn render_page_element(
+        &self,
+        document: &PdfDocument,
+        page_index: usize,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let (bounds, scale) = self.page_placement(page_index, cx)?;
+        let page_render = self.page_renders.get(&page_index);
+        let has_failed = page_render.is_some_and(|page_render| page_render.has_failed);
+        let images = [page_render, self.detail_renders.get(&page_index)]
+            .into_iter()
+            .flatten()
+            .filter_map(|page_render| page_render.image.as_ref())
+            .map(|(region, image)| {
+                let scale = f32::from(bounds.size.width) / region.page_size.width as f32;
+                let bounds = scale_bounds(region.bounds.map(|coordinate| coordinate as f32), scale);
+                positioned(bounds).child(img(image.clone()).size_full().object_fit(ObjectFit::Fill))
+            })
+            .collect::<Vec<_>>();
+
+        let content = document.loaded_page_content(page_index);
+        let highlights = content.map(|content| {
+            let colors = cx.theme().colors();
+            let highlight = |range: &Range<TextPosition>, color: Hsla| {
+                offsets_in_page(range, page_index)
+                    .map(|offsets| content.text_bounds(&offsets))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(move |bounds| {
+                        // Opaque colors would hide the text, which is part of the image.
+                        let color = color.alpha(color.a.min(0.4));
+                        positioned(scale_bounds(bounds, scale)).bg(color)
+                    })
+            };
+            let first_match = self
+                .search_matches
+                .partition_point(|range| range.end.page_index < page_index);
+            let mut highlights = self
+                .search_matches
+                .iter()
+                .skip(first_match)
+                .take_while(|range| range.start.page_index <= page_index)
+                .flat_map(|range| {
+                    let color = if self.active_match.as_ref() == Some(range) {
+                        colors.search_active_match_background
+                    } else {
+                        colors.search_match_background
+                    };
+                    highlight(range, color)
+                })
+                .collect::<Vec<_>>();
+            if let Some(range) = self.selected_range() {
+                let color = cx.theme().players().local().selection;
+                highlights.extend(highlight(&range, color));
+            }
+            highlights
+        });
+        let links = content.map(|content| {
+            content
+                .links
+                .iter()
+                .enumerate()
+                .map(|(link_index, link)| {
+                    let target = link.target.clone();
+                    let tooltip = match &target {
+                        LinkTarget::Url(url) => url.clone(),
+                        LinkTarget::Page { page_index, .. } => {
+                            format!("Go to Page {}", page_index + 1)
+                        }
+                    };
+                    positioned(scale_bounds(link.bounds, scale))
+                        .id(("pdf-link", link_index))
+                        .cursor_pointer()
+                        .tooltip(Tooltip::text(tooltip))
+                        .on_click(cx.listener(move |this, _, _, cx| this.follow_link(&target, cx)))
+                })
+                .collect::<Vec<_>>()
+        });
+
+        Some(
+            positioned(bounds)
+                .id(("pdf-page", page_index))
+                .bg(gpui::white())
+                .when(content.is_some_and(|content| content.has_text()), |this| {
+                    this.cursor_text()
+                })
+                .child(
+                    // Drawn around the page, since the image has to cover it exactly.
+                    div()
+                        .absolute()
+                        .inset(px(-1.0))
+                        .border_1()
+                        .border_color(cx.theme().colors().border),
+                )
+                .children(images)
+                .when(has_failed, |this| {
+                    this.child(
+                        h_flex().size_full().justify_center().child(
+                            Label::new("This page could not be displayed")
+                                .color(Color::Custom(gpui::black())),
+                        ),
+                    )
+                })
+                .children(highlights.into_iter().flatten())
+                .children(links.into_iter().flatten())
+                .into_any_element(),
+        )
+    }
+
+    fn render_password_prompt(
+        &self,
+        password_prompt: &PasswordPrompt,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let is_unlocking = password_prompt.unlock_task.is_some();
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(Label::new("This PDF is protected with a password"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| {
+                        this.submit_password(cx);
+                    }))
+                    .child(
+                        div()
+                            .w_64()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(cx.theme().colors().border)
+                            .child(password_prompt.editor.clone()),
+                    )
+                    .child(
+                        Button::new("unlock-pdf", "Open")
+                            .style(ButtonStyle::Filled)
+                            .disabled(is_unlocking)
+                            .on_click(cx.listener(|this, _, _, cx| this.submit_password(cx))),
+                    ),
+            )
+            .children(
+                password_prompt
+                    .error
+                    .clone()
+                    .map(|error| Label::new(error).size(LabelSize::Small).color(Color::Error)),
+            )
+    }
+}
+
+/// The part of the range that is on the page, as offsets in its text.
+fn offsets_in_page(range: &Range<TextPosition>, page_index: usize) -> Option<Range<usize>> {
+    if !(range.start.page_index..=range.end.page_index).contains(&page_index) {
+        return None;
+    }
+    let start = if range.start.page_index == page_index {
+        range.start.offset
+    } else {
+        0
+    };
+    let end = if range.end.page_index == page_index {
+        range.end.offset
+    } else {
+        usize::MAX
+    };
+    Some(start..end)
+}
+
+/// PDFs are often untrusted, so their links must not be able to open local files
+/// or to launch other applications.
+fn is_safe_url(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)| {
+        ["http", "https", "mailto"]
+            .iter()
+            .any(|safe_scheme| scheme.eq_ignore_ascii_case(safe_scheme))
+    })
+}
+
+fn scale_bounds(bounds: Bounds<f32>, scale: f32) -> Bounds<Pixels> {
+    bounds.map(|coordinate| px(coordinate * scale))
+}
+
+fn positioned(bounds: Bounds<Pixels>) -> gpui::Div {
+    div()
+        .absolute()
+        .left(bounds.left())
+        .top(bounds.top())
+        .w(bounds.size.width)
+        .h(bounds.size.height)
 }
 
 /// Builds the visible pages during prepaint, because the layout depends on the
@@ -728,17 +1432,51 @@ impl Element for PdfPagesElement {
         cx: &mut App,
     ) {
         pages.paint(window, cx);
+
+        // The mouse can leave the view while selecting.
+        if self.pdf_view.read(cx).is_selecting {
+            window.on_mouse_event({
+                let pdf_view = self.pdf_view.clone();
+                move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        pdf_view.update(cx, |pdf_view, cx| {
+                            pdf_view.handle_selection_drag(event, window, cx);
+                        });
+                    }
+                }
+            });
+            window.on_mouse_event({
+                let pdf_view = self.pdf_view.clone();
+                move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        pdf_view.update(cx, |pdf_view, cx| pdf_view.finish_selection(cx));
+                    }
+                }
+            });
+        }
     }
 }
 
 impl Focusable for PdfView {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match &self.password_prompt {
+            Some(password_prompt) => password_prompt.editor.focus_handle(cx),
+            None => self.focus_handle.clone(),
+        }
     }
 }
 
 impl Render for PdfView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match &self.password_prompt {
+            Some(password_prompt) => self
+                .render_password_prompt(password_prompt, cx)
+                .into_any_element(),
+            None => PdfPagesElement {
+                pdf_view: cx.entity(),
+            }
+            .into_any_element(),
+        };
         div()
             .track_focus(&self.focus_handle)
             .key_context("PdfViewer")
@@ -755,12 +1493,12 @@ impl Render for PdfView {
             .on_action(cx.listener(Self::scroll_to_top))
             .on_action(cx.listener(Self::scroll_to_bottom))
             .on_action(cx.listener(Self::reveal_in_file_manager))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::select_all))
             .size_full()
             .relative()
             .bg(cx.theme().colors().editor_background)
-            .child(PdfPagesElement {
-                pdf_view: cx.entity(),
-            })
+            .child(content)
             .custom_scrollbars(
                 Scrollbars::for_settings::<EditorSettingsScrollbarProxy>()
                     .show_along(ScrollAxes::Both)
@@ -781,6 +1519,7 @@ impl Item for PdfView {
                 f(ItemEvent::UpdateTab);
                 f(ItemEvent::UpdateBreadcrumbs);
             }
+            PdfViewEvent::StateChanged => {}
         }
     }
 
@@ -861,6 +1600,14 @@ impl Item for PdfView {
         ))
     }
 
+    fn as_searchable(
+        &self,
+        handle: &Entity<Self>,
+        _: &App,
+    ) -> Option<Box<dyn SearchableItemHandle>> {
+        Some(Box::new(handle.clone()))
+    }
+
     fn can_split(&self) -> bool {
         true
     }
@@ -868,7 +1615,7 @@ impl Item for PdfView {
     fn clone_on_split(
         &self,
         _: Option<WorkspaceId>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Option<Entity<Self>>> {
         let pdf_item = self.pdf_item.clone();
@@ -877,7 +1624,7 @@ impl Item for PdfView {
         let layout = self.layout.clone();
         let offset = self.scroll_handle.offset();
         Task::ready(Some(cx.new(|cx| {
-            let mut this = Self::new(pdf_item, project, cx);
+            let mut this = Self::new(pdf_item, project, window, cx);
             this.zoom = zoom;
             this.layout = layout;
             this.scroll_handle.set_offset(offset);
@@ -901,10 +1648,10 @@ impl ProjectItem for PdfView {
         project: Entity<Project>,
         _: Option<&Pane>,
         item: Entity<Self::Item>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new(item, project, cx)
+        Self::new(item, project, window, cx)
     }
 
     fn for_broken_project_item(
@@ -933,8 +1680,8 @@ impl SerializableItem for PdfView {
     ) -> Task<Result<Entity<Self>>> {
         let db = PdfViewerDb::global(cx);
         window.spawn(cx, async move |cx| {
-            let path = db
-                .get_path(item_id, workspace_id)?
+            let (path, page_index, page_fraction, margin_offset, zoom_level, fit_to_width) = db
+                .get_view(item_id, workspace_id)?
                 .context("No PDF path found")?;
             let (worktree, relative_path) = project
                 .update(cx, |project, cx| {
@@ -949,7 +1696,27 @@ impl SerializableItem for PdfView {
             let pdf_item = cx
                 .update(|_, cx| PdfItem::open(&project, project_path, cx))?
                 .await?;
-            cx.update(|_, cx| cx.new(|cx| Self::new(pdf_item, project, cx)))
+            cx.update(|window, cx| {
+                cx.new(|cx| {
+                    let mut this = Self::new(pdf_item, project, window, cx);
+                    this.zoom = match zoom_level {
+                        Some(zoom_level) => Zoom::Level(zoom_level),
+                        None if fit_to_width => Zoom::FitToWidth,
+                        None => Zoom::Automatic,
+                    };
+                    let position = DocumentPosition {
+                        page_index,
+                        page_fraction: point(0.5, page_fraction),
+                        margin_offset: point(px(0.0), px(margin_offset)),
+                    };
+                    this.pending_position = Some(position);
+                    this.last_state = Some(ViewState {
+                        position,
+                        zoom: this.zoom,
+                    });
+                    this
+                })
+            })
         })
     }
 
@@ -973,11 +1740,188 @@ impl SerializableItem for PdfView {
         let workspace_id = workspace.database_id()?;
         let path = self.pdf_item.read(cx).abs_path(cx)?;
         let db = PdfViewerDb::global(cx);
-        Some(cx.background_spawn(async move { db.save_path(item_id, workspace_id, path).await }))
+        let state = self.last_state;
+        let (page_index, page_fraction, margin_offset) = state.map_or((0, 0.0, 0.0), |state| {
+            (
+                state.position.page_index,
+                state.position.page_fraction.y,
+                f32::from(state.position.margin_offset.y),
+            )
+        });
+        let zoom_level = match self.zoom {
+            Zoom::Level(zoom_level) => Some(zoom_level),
+            Zoom::Automatic | Zoom::FitToWidth => None,
+        };
+        let fit_to_width = self.zoom == Zoom::FitToWidth;
+        Some(cx.background_spawn(async move {
+            db.save_view(
+                item_id,
+                workspace_id,
+                path,
+                page_index,
+                page_fraction,
+                margin_offset,
+                zoom_level,
+                fit_to_width,
+            )
+            .await
+        }))
     }
 
-    fn should_serialize(&self, _: &Self::Event) -> bool {
-        false
+    fn should_serialize(&self, event: &Self::Event) -> bool {
+        matches!(event, PdfViewEvent::StateChanged)
+    }
+}
+
+impl SearchableItem for PdfView {
+    type Match = Range<TextPosition>;
+
+    fn supported_options(&self) -> SearchOptions {
+        SearchOptions {
+            case: true,
+            word: true,
+            regex: true,
+            replacement: false,
+            selection: false,
+            select_all: false,
+            find_in_results: false,
+        }
+    }
+
+    fn get_matches(&self, _: &mut Window, _: &mut App) -> (Vec<Self::Match>, SearchToken) {
+        (self.search_matches.clone(), SearchToken::default())
+    }
+
+    fn clear_matches(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.search_matches.clear();
+        self.active_match = None;
+        cx.notify();
+    }
+
+    fn update_matches(
+        &mut self,
+        matches: &[Self::Match],
+        active_match_index: Option<usize>,
+        _: SearchToken,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_matches = matches.to_vec();
+        self.active_match = active_match_index.and_then(|index| matches.get(index).cloned());
+        cx.notify();
+    }
+
+    fn query_suggestion(
+        &mut self,
+        _: Option<SeedQuerySetting>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let Some((range, document)) = self.selected_range().zip(self.document(cx)) else {
+            return String::new();
+        };
+        if range.start.page_index != range.end.page_index {
+            return String::new();
+        }
+        document
+            .loaded_page_content(range.start.page_index)
+            .map(|content| content.text_in_range(range.start.offset..range.end.offset))
+            .filter(|text| !text.contains('\n'))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn activate_match(
+        &mut self,
+        index: usize,
+        matches: &[Self::Match],
+        _: SearchToken,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(active_match) = matches.get(index) {
+            self.active_match = Some(active_match.clone());
+            self.scroll_to_text(active_match, cx);
+            cx.emit(SearchEvent::ActiveMatchChanged);
+        }
+    }
+
+    fn select_matches(
+        &mut self,
+        _: &[Self::Match],
+        _: SearchToken,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    fn replace(
+        &mut self,
+        _: &Self::Match,
+        _: &SearchQuery,
+        _: SearchToken,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    fn find_matches(
+        &mut self,
+        query: Arc<SearchQuery>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Vec<Self::Match>> {
+        let Some(document) = self.document(cx) else {
+            return Task::ready(Vec::new());
+        };
+        cx.spawn(async move |_, cx| {
+            let mut matches = Vec::new();
+            for page_index in 0..document.page_sizes().len() {
+                // Awaiting each page allows to cancel the search in between.
+                let page_matches = cx
+                    .background_spawn({
+                        let document = document.clone();
+                        let query = query.clone();
+                        async move { document.page_content(page_index).find(&query) }
+                    })
+                    .await;
+                let position = |offset| TextPosition { page_index, offset };
+                matches.extend(
+                    page_matches
+                        .into_iter()
+                        .map(|range| position(range.start)..position(range.end)),
+                );
+            }
+            matches
+        })
+    }
+
+    fn active_match_index(
+        &mut self,
+        direction: Direction,
+        matches: &[Self::Match],
+        _: SearchToken,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        let last_index = matches.len().checked_sub(1)?;
+        let position = self.active_match.as_ref().map_or(
+            TextPosition {
+                page_index: self.current_page(),
+                offset: 0,
+            },
+            |active_match| active_match.start,
+        );
+        Some(match direction {
+            Direction::Next => {
+                let index = matches.partition_point(|range| range.start < position);
+                if index > last_index { 0 } else { index }
+            }
+            Direction::Prev => matches
+                .partition_point(|range| range.start <= position)
+                .checked_sub(1)
+                .unwrap_or(last_index),
+        })
     }
 }
 
@@ -1057,6 +2001,9 @@ impl Render for PdfViewToolbarControls {
         let Some(pdf_view) = self.pdf_view.as_ref().and_then(|view| view.upgrade()) else {
             return div().into_any_element();
         };
+        if pdf_view.read(cx).password_prompt.is_some() {
+            return div().into_any_element();
+        }
         let page_count = pdf_view.read(cx).page_count(cx);
         let page_number = pdf_view.read(cx).current_page() + 1;
         let zoom_percentage = (pdf_view.read(cx).zoom_level() * 100.0).round() as i32;
@@ -1221,7 +2168,36 @@ mod tests {
                 .iter()
                 .map(|_| "<< /Type /Page /Parent 2 0 R /Contents 3 0 R >>".to_string()),
         );
+        build_pdf(&objects)
+    }
 
+    /// Builds a PDF with links and text, whose second page can be reached through
+    /// a named destination.
+    fn text_pdf() -> Vec<u8> {
+        let stream = |content: &str| {
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            )
+        };
+        build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /Names << /Dests << /Names [(second) [4 0 R /XYZ 0 692 0]] >> >> >>"
+                .to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 612 792] \
+             /Resources << /Font << /F 5 0 R >> >> >>"
+                .to_string(),
+            "<< /Type /Page /Parent 2 0 R /Contents 6 0 R /Annots [\
+             << /Type /Annot /Subtype /Link /Rect [72 600 272 620] /A << /S /URI /URI (https://zed.dev) >> >> \
+             << /Type /Annot /Subtype /Link /Rect [72 500 272 520] /Dest (second) >>] >>"
+                .to_string(),
+            "<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            stream("BT /F 20 Tf 72 700 Td (The quick brown) Tj 0 -24 Td [(fox) -600 (jumps)] TJ ET"),
+            stream("BT /F 20 Tf 72 700 Td (Another fox) Tj ET"),
+        ])
+    }
+
+    fn build_pdf(objects: &[String]) -> Vec<u8> {
         let mut pdf = "%PDF-1.7\n".to_string();
         let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
         for (index, object) in objects.iter().enumerate() {
@@ -1272,7 +2248,8 @@ mod tests {
         let pdf_item = open_pdf(&project, "document.pdf", cx)
             .await
             .expect("the PDF should open");
-        let (pdf_view, cx) = cx.add_window_view(|_, cx| PdfView::new(pdf_item, project, cx));
+        let (pdf_view, cx) =
+            cx.add_window_view(|window, cx| PdfView::new(pdf_item, project, window, cx));
         cx.simulate_resize(size(px(848.0), px(600.0)));
         render_pages(cx);
         (pdf_view, cx)
@@ -1294,7 +2271,7 @@ mod tests {
                 .page_renders
                 .iter()
                 .filter_map(|(page_index, page_render)| {
-                    let image = page_render.image.as_ref()?;
+                    let (_, image) = page_render.image.as_ref()?;
                     let size = image.size(0);
                     let pixels = image.as_bytes(0)?.as_chunks::<4>().0;
                     let center = *pixels.get(pixels.len() / 2)?;
@@ -1304,6 +2281,320 @@ mod tests {
             pages.sort();
             pages
         })
+    }
+
+    async fn open_document(
+        content: Vec<u8>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<PdfView>, &mut VisualTestContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.create_dir(path!("/root").as_ref())
+            .await
+            .expect("the directory should be created");
+        fs.insert_file(path!("/root/document.pdf"), content).await;
+        open_pdf_view(&fs, cx).await
+    }
+
+    fn copied_text(cx: &mut VisualTestContext) -> Option<String> {
+        cx.dispatch_action(Copy);
+        cx.run_until_parked();
+        cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    /// The location in the window of a point on a page.
+    fn window_location(
+        pdf_view: &Entity<PdfView>,
+        page_index: usize,
+        location: Point<f32>,
+        cx: &mut VisualTestContext,
+    ) -> Point<Pixels> {
+        pdf_view.read_with(cx, |pdf_view, cx| {
+            let (page, scale) = pdf_view
+                .page_placement(page_index, cx)
+                .expect("the page should exist");
+            pdf_view.scroll_handle.bounds().origin
+                + pdf_view.scroll_handle.offset()
+                + page.origin
+                + location.map(|coordinate| px(coordinate * scale))
+        })
+    }
+
+    #[gpui::test]
+    async fn test_selecting_and_copying_text(cx: &mut TestAppContext) {
+        let (pdf_view, cx) = open_document(text_pdf(), cx).await;
+
+        // The baselines of the lines are 92 and 116 points below the top.
+        let start = window_location(&pdf_view, 0, point(73.0, 86.0), cx);
+        let end = window_location(&pdf_view, 0, point(500.0, 110.0), cx);
+        cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        assert_eq!(
+            copied_text(cx).as_deref(),
+            Some("The quick brown\nfox jumps")
+        );
+
+        let word = window_location(&pdf_view, 0, point(125.0, 86.0), cx);
+        cx.simulate_event(MouseDownEvent {
+            position: word,
+            button: MouseButton::Left,
+            click_count: 2,
+            ..Default::default()
+        });
+        cx.simulate_mouse_up(word, MouseButton::Left, Default::default());
+        assert_eq!(copied_text(cx).as_deref(), Some("quick"));
+
+        cx.dispatch_action(SelectAll);
+        assert_eq!(
+            copied_text(cx).as_deref(),
+            Some("The quick brown\nfox jumps\nAnother fox")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_dragging_outside_of_view_scrolls(cx: &mut TestAppContext) {
+        let (pdf_view, cx) = open_document(text_pdf(), cx).await;
+        let start = window_location(&pdf_view, 0, point(73.0, 86.0), cx);
+        cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        let outside = point(start.x + px(400.0), px(700.0));
+        cx.simulate_mouse_move(outside, MouseButton::Left, Default::default());
+        for _ in 0..200 {
+            cx.executor().advance_clock(AUTOSCROLL_INTERVAL);
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(outside, MouseButton::Left, Default::default());
+        assert_eq!(pdf_view.read_with(cx, |view, _| view.current_page()), 1);
+        assert_eq!(
+            copied_text(cx).as_deref(),
+            Some("The quick brown\nfox jumps\nAnother fox")
+        );
+        let offset = pdf_view.read_with(cx, |view, _| view.scroll_handle.offset());
+        cx.executor().advance_clock(AUTOSCROLL_INTERVAL * 10);
+        cx.run_until_parked();
+        assert_eq!(
+            pdf_view.read_with(cx, |view, _| view.scroll_handle.offset()),
+            offset
+        );
+    }
+
+    #[gpui::test]
+    async fn test_search(cx: &mut TestAppContext) {
+        let (pdf_view, cx) = open_document(text_pdf(), cx).await;
+        let search = |query: &str, cx: &mut VisualTestContext| {
+            let query = SearchQuery::text(
+                query,
+                false,
+                false,
+                false,
+                Default::default(),
+                Default::default(),
+                false,
+                None,
+            )
+            .expect("the query should be valid");
+            pdf_view.update_in(cx, |pdf_view, window, cx| {
+                pdf_view.find_matches(Arc::new(query), window, cx)
+            })
+        };
+        assert!(search("cat", cx).await.is_empty());
+        assert_eq!(
+            search("brown fox", cx).await.len(),
+            1,
+            "wrapped phrases should be found"
+        );
+
+        let matches = search("FOX", cx).await;
+        assert_eq!(
+            matches
+                .iter()
+                .map(|range| range.start.page_index)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+        pdf_view.update_in(cx, |pdf_view, window, cx| {
+            let token = SearchToken::default();
+            let index = pdf_view.active_match_index(Direction::Next, &matches, token, window, cx);
+            assert_eq!(index, Some(0));
+            pdf_view.update_matches(&matches, index, token, window, cx);
+            pdf_view.activate_match(1, &matches, token, window, cx);
+            let index = pdf_view.active_match_index(Direction::Next, &matches, token, window, cx);
+            assert_eq!(index, Some(1));
+        });
+        cx.run_until_parked();
+        assert_eq!(pdf_view.read_with(cx, |view, _| view.current_page()), 1);
+    }
+
+    #[gpui::test]
+    async fn test_links(cx: &mut TestAppContext) {
+        let (pdf_view, cx) = open_document(text_pdf(), cx).await;
+
+        let url = window_location(&pdf_view, 0, point(100.0, 182.0), cx);
+        cx.simulate_click(url, Default::default());
+        assert_eq!(cx.opened_url().as_deref(), Some("https://zed.dev"));
+
+        let internal_link = window_location(&pdf_view, 0, point(100.0, 282.0), cx);
+        cx.simulate_click(internal_link, Default::default());
+        cx.run_until_parked();
+        let destination = window_location(&pdf_view, 1, point(0.0, 100.0), cx);
+        let top = pdf_view.read_with(cx, |view, _| view.scroll_handle.bounds().top());
+        assert!((destination.y - top).abs() < px(1.0));
+
+        assert!(is_safe_url("HTTPS://zed.dev"));
+        assert!(is_safe_url("mailto:hi@zed.dev"));
+        for url in ["file:///etc/passwd", "zed://settings", "zed.dev", ""] {
+            assert!(!is_safe_url(url), "{url}");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_password_protected_document(cx: &mut TestAppContext) {
+        let content = include_bytes!("../test_data/protected.pdf").to_vec();
+        let (pdf_view, cx) = open_document(content, cx).await;
+        let submit = |password: &str, cx: &mut VisualTestContext| {
+            pdf_view.update_in(cx, |pdf_view, window, cx| {
+                let password_prompt = pdf_view
+                    .password_prompt
+                    .as_ref()
+                    .expect("the password should be requested");
+                password_prompt.editor.update(cx, |editor, cx| {
+                    editor.set_text(password, window, cx);
+                });
+                pdf_view.focus_handle(cx).focus(window, cx);
+            });
+            cx.dispatch_action(menu::Confirm);
+            render_pages(cx);
+        };
+        assert_eq!(pdf_view.read_with(cx, |view, cx| view.page_count(cx)), 0);
+
+        submit("wrong", cx);
+        pdf_view.read_with(cx, |pdf_view, _| {
+            let password_prompt = pdf_view.password_prompt.as_ref();
+            assert_eq!(
+                password_prompt.and_then(|prompt| prompt.error.as_deref()),
+                Some("Incorrect password")
+            );
+        });
+
+        submit("secret", cx);
+        pdf_view.update_in(cx, |pdf_view, window, cx| {
+            assert!(pdf_view.password_prompt.is_none());
+            assert_eq!(pdf_view.page_count(cx), 1);
+            assert!(pdf_view.focus_handle.is_focused(window));
+        });
+        assert_eq!(rendered_pages(&pdf_view, cx).len(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_large_pages_are_rendered_in_full_resolution(cx: &mut TestAppContext) {
+        let (pdf_view, cx) = open_document(test_pdf(1, "1 0 0"), cx).await;
+        let details = |cx: &mut VisualTestContext| {
+            pdf_view.read_with(cx, |pdf_view, _| {
+                pdf_view
+                    .detail_renders
+                    .values()
+                    .filter_map(|render| {
+                        let (region, image) = render.image.as_ref()?;
+                        let pixels = image.as_bytes(0)?.as_chunks::<4>().0;
+                        assert_eq!(pixels.get(pixels.len() / 2), Some(&RED));
+                        Some(*region)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert!(details(cx).is_empty());
+
+        pdf_view.update(cx, |pdf_view, cx| {
+            pdf_view.set_zoom(Zoom::Level(page_layout::MAX_ZOOM), None, cx)
+        });
+        render_pages(cx);
+        let scale_factor = cx.update(|window, _| window.scale_factor());
+        let [region] = details(cx)[..] else {
+            panic!("the visible part of the page should be rendered");
+        };
+        assert_eq!(
+            region.page_size.width,
+            (816.0 * page_layout::MAX_ZOOM * scale_factor) as u32
+        );
+
+        pdf_view.update(cx, |pdf_view, cx| pdf_view.scroll_by(px(20.0), cx));
+        render_pages(cx);
+        assert_eq!(details(cx), [region], "small movements should be covered");
+        pdf_view.update(cx, |pdf_view, cx| pdf_view.scroll_by(px(2000.0), cx));
+        render_pages(cx);
+        assert_ne!(details(cx), [region]);
+
+        pdf_view.update(cx, |pdf_view, cx| {
+            pdf_view.set_zoom(Zoom::Level(1.0), None, cx)
+        });
+        render_pages(cx);
+        assert!(details(cx).is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_restoring_position(cx: &mut TestAppContext) {
+        let (pdf_view, cx) = open_document(test_pdf(9, "1 0 0"), cx).await;
+        pdf_view.update(cx, |pdf_view, cx| {
+            pdf_view.set_zoom(Zoom::Level(1.5), None, cx)
+        });
+        cx.run_until_parked();
+        pdf_view.update(cx, |pdf_view, cx| {
+            pdf_view.go_to_page(5, cx);
+            pdf_view.scroll_by(px(300.0), cx);
+        });
+        cx.run_until_parked();
+        let (state, offset, pdf_item, project) = pdf_view.read_with(cx, |pdf_view, _| {
+            (
+                pdf_view.last_state.expect("the state should be known"),
+                pdf_view.scroll_handle.offset(),
+                pdf_view.pdf_item.clone(),
+                pdf_view.project.clone(),
+            )
+        });
+
+        let restored_view = cx.update(|window, cx| {
+            cx.new(|cx| {
+                let mut view = PdfView::new(pdf_item, project, window, cx);
+                view.zoom = state.zoom;
+                view.pending_position = Some(state.position);
+                view
+            })
+        });
+        restored_view.update_in(cx, |view, window, cx| {
+            view.update_layout(size(px(848.0), px(600.0)), window.scale_factor(), cx);
+            assert!((view.scroll_handle.offset().y - offset.y).abs() < px(1.0));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_persistence(cx: &mut TestAppContext) {
+        init_test(cx);
+        let db = cx.update(|cx| PdfViewerDb::global(cx));
+        let workspace_db = cx.update(|cx| workspace::WorkspaceDb::global(cx));
+        let workspace_id = workspace_db
+            .next_id()
+            .await
+            .expect("the workspace should be created");
+        let path = PathBuf::from(path!("/root/document.pdf"));
+        for (zoom_level, fit_to_width) in [(Some(1.5), false), (None, true)] {
+            db.save_view(
+                1,
+                workspace_id,
+                path.clone(),
+                5,
+                0.25,
+                -16.0,
+                zoom_level,
+                fit_to_width,
+            )
+            .await
+            .expect("the view should be saved");
+            assert_eq!(
+                db.get_view(1, workspace_id)
+                    .expect("the view should be loaded"),
+                Some((path.clone(), 5, 0.25, -16.0, zoom_level, fit_to_width))
+            );
+        }
     }
 
     const RED: [u8; 4] = [0, 0, 255, 255];
@@ -1512,37 +2803,57 @@ mod persistence {
     impl Domain for PdfViewerDb {
         const NAME: &str = stringify!(PdfViewerDb);
 
-        const MIGRATIONS: &[&str] = &[sql!(
-            CREATE TABLE pdf_viewers (
-                workspace_id INTEGER,
-                item_id INTEGER UNIQUE,
+        const MIGRATIONS: &[&str] = &[
+            sql!(
+                CREATE TABLE pdf_viewers (
+                    workspace_id INTEGER,
+                    item_id INTEGER UNIQUE,
 
-                path BLOB,
+                    path BLOB,
 
-                PRIMARY KEY(workspace_id, item_id),
-                FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
-                ON DELETE CASCADE
-            ) STRICT;
-        )];
+                    PRIMARY KEY(workspace_id, item_id),
+                    FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+                    ON DELETE CASCADE
+                ) STRICT;
+            ),
+            sql!(
+                ALTER TABLE pdf_viewers ADD COLUMN page_index INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE pdf_viewers ADD COLUMN page_fraction REAL NOT NULL DEFAULT 0;
+                ALTER TABLE pdf_viewers ADD COLUMN margin_offset REAL NOT NULL DEFAULT 0;
+                ALTER TABLE pdf_viewers ADD COLUMN zoom_level REAL;
+                ALTER TABLE pdf_viewers ADD COLUMN fit_to_width INTEGER NOT NULL DEFAULT 0;
+            ),
+        ];
     }
 
     db::static_connection!(PdfViewerDb, [WorkspaceDb]);
 
     impl PdfViewerDb {
         query! {
-            pub async fn save_path(
+            pub async fn save_view(
                 item_id: ItemId,
                 workspace_id: WorkspaceId,
-                path: PathBuf
+                path: PathBuf,
+                page_index: usize,
+                page_fraction: f32,
+                margin_offset: f32,
+                zoom_level: Option<f32>,
+                fit_to_width: bool
             ) -> Result<()> {
-                INSERT OR REPLACE INTO pdf_viewers(item_id, workspace_id, path)
-                VALUES (?, ?, ?)
+                INSERT OR REPLACE INTO pdf_viewers(
+                    item_id, workspace_id, path,
+                    page_index, page_fraction, margin_offset, zoom_level, fit_to_width
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             }
         }
 
         query! {
-            pub fn get_path(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<PathBuf>> {
-                SELECT path
+            pub fn get_view(
+                item_id: ItemId,
+                workspace_id: WorkspaceId
+            ) -> Result<Option<(PathBuf, usize, f32, f32, Option<f32>, bool)>> {
+                SELECT path, page_index, page_fraction, margin_offset, zoom_level, fit_to_width
                 FROM pdf_viewers
                 WHERE item_id = ? AND workspace_id = ?
             }

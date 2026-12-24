@@ -13501,6 +13501,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "collections",
+ "crashes",
  "db",
  "editor",
  "file_icons",

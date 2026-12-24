@@ -8,6 +8,7 @@ use std::{panic::Location, pin::Pin};
 use system_specs::GpuSpecs;
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     env,
     fs::{self, File},
@@ -27,10 +28,35 @@ pub use minidumper::Client;
 const CRASH_HANDLER_PING_TIMEOUT: Duration = Duration::from_secs(60);
 const CRASH_HANDLER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+thread_local! {
+    static IS_CATCHING_PANICS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs code that may panic on untrusted input, returning the panic message
+/// instead of crashing the process.
+///
+/// Only panics on the current thread are caught, so the closure must not hand
+/// work to other threads.
+pub fn catch_panic<T>(run: impl FnOnce() -> T) -> Result<T, String> {
+    let was_catching_panics = IS_CATCHING_PANICS.replace(true);
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(run));
+    IS_CATCHING_PANICS.set(was_catching_panics);
+    result.map_err(|payload| {
+        payload
+            .downcast_ref::<&str>()
+            .map(|message| message.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string())
+    })
+}
+
 /// Force a backtrace to be printed on panic.
 pub fn force_backtrace() {
     let old_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
+        if IS_CATCHING_PANICS.get() {
+            return;
+        }
         unsafe { env::set_var("RUST_BACKTRACE", "1") };
         old_hook(info);
         // prevent the macOS crash dialog from popping up
@@ -94,6 +120,9 @@ where
     panic::set_hook({
         let client = client.clone();
         Box::new(move |payload| {
+            if IS_CATCHING_PANICS.get() {
+                return;
+            }
             panic_hook(
                 client.clone(),
                 payload.payload_as_str().unwrap_or("Box<Any>"),
@@ -779,6 +808,16 @@ mod tests {
     /// Clearing a tag has to remove it rather than record an empty value,
     /// because that is how an application withdraws identifying state from
     /// crashes it has not produced yet.
+    #[test]
+    fn catch_panic_returns_the_message() {
+        assert_eq!(catch_panic(|| 1), Ok(1));
+        assert_eq!(
+            catch_panic(|| panic!("invalid {}", "input")),
+            Err::<(), _>("invalid input".to_string())
+        );
+        assert!(!IS_CATCHING_PANICS.get());
+    }
+
     #[test]
     fn setting_tags_updates_and_removes_values() {
         let server = test_crash_server();

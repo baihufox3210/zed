@@ -4628,6 +4628,71 @@ async fn test_buffer_conflict_after_save(
 }
 
 #[gpui::test(iterations = 10)]
+async fn test_loading_binary_files(
+    executor: BackgroundExecutor,
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    let mut server = TestServer::start(executor.clone()).await;
+    let client_a = server.create_client(cx_a, "user_a").await;
+    let client_b = server.create_client(cx_b, "user_b").await;
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+    let active_call_a = cx_a.read(ActiveCall::global);
+
+    // Larger than the chunks that files are split into.
+    let large_content = (0..2 * 1024 * 1024 + 7)
+        .map(|index: u32| (index % 251) as u8)
+        .collect::<Vec<_>>();
+    client_a
+        .fs()
+        .insert_tree(path!("/dir"), json!({ ".env": "SECRET=1" }))
+        .await;
+    client_a
+        .fs()
+        .insert_file(path!("/dir/large.pdf"), large_content.clone())
+        .await;
+    client_a
+        .fs()
+        .insert_file(path!("/dir/empty.pdf"), Vec::new())
+        .await;
+    let (project_a, worktree_id) = client_a.build_local_project(path!("/dir"), cx_a).await;
+    let project_id = active_call_a
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .unwrap();
+    let project_b = client_b.join_remote_project(project_id, cx_b).await;
+    executor.run_until_parked();
+
+    let load_file = |path: &str, cx_b: &mut TestAppContext| {
+        let project_path = ProjectPath {
+            worktree_id,
+            path: rel_path(path).into(),
+        };
+        project_b.update(cx_b, |project, cx| {
+            project.load_binary_file(&project_path, cx)
+        })
+    };
+    assert!(load_file("large.pdf", cx_b).await.unwrap() == large_content);
+    assert!(load_file("empty.pdf", cx_b).await.unwrap().is_empty());
+    assert!(load_file("missing.pdf", cx_b).await.is_err());
+    assert!(
+        load_file(".env", cx_b).await.is_err(),
+        "private files should not be shared"
+    );
+
+    let load_after_disconnect = load_file("large.pdf", cx_b);
+    active_call_a
+        .update(cx_a, |call, cx| call.unshare_project(project_a, cx))
+        .unwrap();
+    executor.run_until_parked();
+    // Whether the file arrives first is up to the order of messages, but it must not hang.
+    load_after_disconnect.await.ok();
+    assert!(load_file("large.pdf", cx_b).await.is_err());
+}
+
+#[gpui::test(iterations = 10)]
 async fn test_buffer_reloading(
     executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
