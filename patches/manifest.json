@@ -1,0 +1,26 @@
+{
+  "patches": [
+    {
+      "id": "native-background-settings",
+      "name": "Native Background Settings",
+      "description": "Native background settings with whole-window, editor-only and custom region scopes, image selection and cached blur. Rebuild and restart required after source application.",
+      "category": "Display",
+      "source": "patches/native-background-settings.patch",
+      "sha256": "2a16dfb4a317e04adf4dd2da68f49dd8fbc1911ffc5261f5b11a13c4cefa8bd8",
+      "enabled": true,
+      "rebuild_required": true,
+      "base": "51241d4560e98778bbf56a645655652b45993e96"
+    },
+    {
+      "id": "diagnostic-copy-with-code",
+      "name": "Copy Diagnostic with Code",
+      "description": "The Copy Diagnostic buttons in hover popovers, inline diagnostics and the diagnostics panel copy the severity, message, source and code, file location, and the affected source lines as a fenced code block instead of the message alone. Requires rebuilding and restarting Zed.",
+      "category": "Editor",
+      "source": "patches/diagnostic-copy-with-code.patch",
+      "sha256": "db749348c72de996535182d76832555ee14ddee60f43410449657c8c9800a770",
+      "enabled": true,
+      "rebuild_required": false,
+      "base": "51241d4560e98778bbf56a645655652b45993e96"
+    }
+  ]
+}

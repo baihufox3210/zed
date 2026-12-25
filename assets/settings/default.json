@@ -7,6 +7,27 @@
       "resources": [],
     },
   },
+  "background": {
+    // Image
+    "enabled": false,
+    // Coverage: "window", "editor", or "custom" (uses the area switches below).
+    "scope": "window",
+    "editor": true,
+    "panels": true,
+    "assistant": true,
+    "terminal": true,
+    "chrome": true,
+    // Image adjustments
+    "size": "cover",
+    "position": "center",
+    "image_opacity": 1.0,
+    "blur": 0.0,
+    "overlay_opacity": 0.0,
+    // Readability
+    "editor_opacity": 0.8,
+    "surface_opacity": 0.25,
+    "message_opacity": 0.8
+  },
   // The name of the Zed theme to use for the UI.
   //
   // `mode` is one of:

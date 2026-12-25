@@ -11656,7 +11656,11 @@ impl Editor {
         let background = match self.mode {
             EditorMode::SingleLine => cx.theme().system().transparent,
             EditorMode::AutoHeight { .. } => cx.theme().system().transparent,
-            EditorMode::Full { .. } => cx.theme().colors().editor_background,
+            EditorMode::Full { .. } => settings::background::region_color(
+                cx.theme().colors().editor_background,
+                settings::background::Region::Editor,
+                cx,
+            ),
             EditorMode::Minimap { .. } => cx.theme().colors().editor_background.opacity(0.7),
         };
 

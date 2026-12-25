@@ -349,6 +349,8 @@ pub struct SettingsContent {
     #[serde(flatten)]
     pub workspace: WorkspaceSettingsContent,
 
+    pub background: Option<BackgroundSettingsContent>,
+
     #[serde(flatten)]
     pub editor: EditorSettingsContent,
 
@@ -506,6 +508,115 @@ pub struct SettingsContent {
     pub instrumentation: Option<InstrumentationSettingsContent>,
 }
 
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundScope {
+    #[default]
+    Window,
+    Editor,
+    Custom,
+}
+
+impl crate::merge_from::MergeFrom for BackgroundScope {
+    fn merge_from(&mut self, other: &Self) {
+        *self = *other;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct BackgroundSettingsContent {
+    pub scope: Option<BackgroundScope>,
+    pub editor: Option<bool>,
+    pub panels: Option<bool>,
+    pub assistant: Option<bool>,
+    pub terminal: Option<bool>,
+    pub chrome: Option<bool>,
+    pub enabled: Option<bool>,
+    pub image_path: Option<String>,
+    #[serde(serialize_with = "serialize_optional_f32_with_two_decimal_places")]
+    pub image_opacity: Option<f32>,
+    #[serde(serialize_with = "serialize_optional_f32_with_two_decimal_places")]
+    pub editor_opacity: Option<f32>,
+    #[serde(serialize_with = "serialize_optional_f32_with_two_decimal_places")]
+    pub blur: Option<f32>,
+    pub size: Option<BackgroundSize>,
+    pub position: Option<BackgroundPosition>,
+    #[serde(serialize_with = "serialize_optional_f32_with_two_decimal_places")]
+    pub overlay_opacity: Option<f32>,
+    #[serde(serialize_with = "serialize_optional_f32_with_two_decimal_places")]
+    pub surface_opacity: Option<f32>,
+    #[serde(serialize_with = "serialize_optional_f32_with_two_decimal_places")]
+    pub message_opacity: Option<f32>,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundSize {
+    #[default]
+    Cover,
+    Contain,
+    Stretch,
+}
+
+impl crate::merge_from::MergeFrom for BackgroundSize {
+    fn merge_from(&mut self, other: &Self) {
+        *self = *other;
+    }
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundPosition {
+    #[default]
+    Center,
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl crate::merge_from::MergeFrom for BackgroundPosition {
+    fn merge_from(&mut self, other: &Self) {
+        *self = *other;
+    }
+}
+
 /// Configuration for developer-oriented instrumentation tools that collect
 /// diagnostic data about a running Zed instance.
 #[with_fallible_options]
@@ -574,7 +685,7 @@ impl SettingsContent {
 fallible_options::flattened_deserialize!(SettingsContent {
     sections: { project, theme, extension, workspace, editor, remote },
     options: {
-        call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
+        background, call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
         agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
         git,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,

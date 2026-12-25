@@ -1,4 +1,4 @@
-use gpui::{Action as _, App};
+use gpui::{Action as _, App, AppContext as _, PathPromptOptions};
 use itertools::Itertools as _;
 use settings::{
     AudioInputDeviceName, AudioOutputDeviceName, EditPredictionDataCollectionChoice,
@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 use strum::{EnumMessage, IntoDiscriminant as _, VariantArray};
 use theme::SystemAppearance;
 use ui::IntoElement;
+use util::ResultExt as _;
 
 use crate::{
     ActionLink, DynamicItem, PROJECT, SettingField, SettingItem, SettingsFieldMetadata,
@@ -66,6 +67,7 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
     vec![
         general_page(cx),
         appearance_page(),
+        background_page(),
         keymap_page(),
         editor_page(),
         languages_and_tools_page(cx),
@@ -80,6 +82,278 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
         network_page(),
         developer_page(cx),
     ]
+}
+
+fn show_background_error(window: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp, message: String) {
+    window
+        .update(cx, |_, window, cx| {
+            drop(window.prompt(
+                gpui::PromptLevel::Critical,
+                "Background image error",
+                Some(&message),
+                &["OK"],
+                cx,
+            ));
+        })
+        .log_err();
+}
+
+async fn save_background_change(
+    window: gpui::AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+    change: impl FnOnce(&mut SettingsContent, &App) + Send + 'static,
+) {
+    let completion = cx.update(|cx| {
+        settings::update_settings_file_with_completion(<dyn fs::Fs>::global(cx), cx, change)
+    });
+    let error = match completion.await {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(error) => error.to_string(),
+    };
+    show_background_error(
+        window,
+        cx,
+        format!("Could not save background settings: {error}"),
+    );
+}
+
+fn choose_background_image(window: &mut gpui::Window, cx: &mut App) {
+    let window_handle = window.window_handle();
+    let prompt = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("Select background image".into()),
+    });
+    cx.spawn(async move |cx| {
+        let path = match prompt.await {
+            Ok(Ok(Some(paths))) => paths.into_iter().next(),
+            Ok(Ok(None)) => None,
+            Ok(Err(error)) => {
+                show_background_error(
+                    window_handle,
+                    cx,
+                    format!("Could not open image picker: {error:#}"),
+                );
+                None
+            }
+            Err(error) => {
+                show_background_error(window_handle, cx, format!("Image picker failed: {error}"));
+                None
+            }
+        };
+        let Some(path) = path else { return };
+        let supported = path.extension().is_some_and(|extension| {
+            matches!(
+                extension.to_str().map(str::to_ascii_lowercase).as_deref(),
+                Some("png" | "jpg" | "jpeg" | "webp")
+            )
+        });
+        if !supported {
+            show_background_error(
+                window_handle,
+                cx,
+                "Select a PNG, JPEG, or WebP image.".into(),
+            );
+            return;
+        }
+        let Some(image_path) = path.to_str().map(str::to_owned) else {
+            show_background_error(
+                window_handle,
+                cx,
+                "The image path must use valid Unicode characters.".into(),
+            );
+            return;
+        };
+        let validation = cx
+            .background_spawn(async move {
+                image::ImageReader::open(path)
+                    .map_err(anyhow::Error::from)?
+                    .with_guessed_format()
+                    .map_err(anyhow::Error::from)?
+                    .into_dimensions()
+                    .map_err(anyhow::Error::from)
+            })
+            .await;
+        if let Err(error) = validation {
+            show_background_error(
+                window_handle,
+                cx,
+                format!("Could not load image: {error:#}"),
+            );
+            return;
+        }
+        save_background_change(window_handle, cx, move |content, _| {
+            let background = content.background.get_or_insert_default();
+            background.image_path = Some(image_path);
+            background.enabled = Some(true);
+        })
+        .await;
+    })
+    .detach();
+}
+
+fn background_action(
+    window: &mut gpui::Window,
+    cx: &mut App,
+    change: impl FnOnce(&mut SettingsContent, &App) + Send + 'static,
+) {
+    let window_handle = window.window_handle();
+    cx.spawn(async move |cx| save_background_change(window_handle, cx, change).await)
+        .detach();
+}
+
+macro_rules! background_setting {
+    ($title:literal, $description:literal, $field:ident) => {
+        SettingItem {
+            title: $title,
+            description: $description,
+            field: Box::new(SettingField {
+                organization_override: None,
+                json_path: Some(concat!("background.", stringify!($field))),
+                pick: |content| content.background.as_ref()?.$field.as_ref(),
+                write: |content, value, _| {
+                    content.background.get_or_insert_default().$field = value;
+                },
+            }),
+            metadata: None,
+            files: USER,
+        }
+    };
+}
+
+fn background_page() -> SettingsPage {
+    let coverage = DynamicItem {
+        discriminant: background_setting!(
+            "Apply Background To",
+            "Window: one continuous image behind all of Zed. Editor: editing area only. Custom: pick each area.",
+            scope
+        ),
+        pick_discriminant: |content| Some(content.background.as_ref()?.scope? as usize),
+        fields: settings::BackgroundScope::VARIANTS
+            .iter()
+            .map(|scope| match scope {
+                settings::BackgroundScope::Window | settings::BackgroundScope::Editor => Vec::new(),
+                settings::BackgroundScope::Custom => vec![
+                    background_setting!("Editor", "Code and text editing area.", editor),
+                    background_setting!(
+                        "Side Panels",
+                        "Files, Git, outline, and other utility panels.",
+                        panels
+                    ),
+                    background_setting!(
+                        "AI Assistant",
+                        "AI conversations and the agent panel.",
+                        assistant
+                    ),
+                    background_setting!("Terminal", "Terminal panel and terminal tabs.", terminal),
+                    background_setting!(
+                        "Window Bars",
+                        "Title bar, tab bar, toolbar, and status bar.",
+                        chrome
+                    ),
+                ],
+            })
+            .collect(),
+    };
+
+    let items = vec![
+        SettingsPageItem::SectionHeader("Image"),
+        SettingsPageItem::SettingItem(background_setting!(
+            "Show Background",
+            "Display the background image. Choosing an image turns this on; removing it turns it off.",
+            enabled
+        )),
+        SettingsPageItem::ActionLink(ActionLink {
+            title: "Image File".into(),
+            description: Some("PNG, JPEG, or WebP.".into()),
+            button_text: "Choose Image…".into(),
+            on_click: Arc::new(|_, window, cx| choose_background_image(window, cx)),
+            files: USER,
+        }),
+        SettingsPageItem::ActionLink(ActionLink {
+            title: "Remove Image".into(),
+            description: Some("Clear the image and hide the background.".into()),
+            button_text: "Remove".into(),
+            on_click: Arc::new(|_, window, cx| {
+                background_action(window, cx, |content, _| {
+                    let background = content.background.get_or_insert_default();
+                    background.image_path = None;
+                    background.enabled = Some(false);
+                });
+            }),
+            files: USER,
+        }),
+        SettingsPageItem::SubPageLink(SubPageLink {
+            title: "Preview".into(),
+            r#type: Default::default(),
+            description: Some("See the image behind a sample editor.".into()),
+            search_aliases: &[],
+            json_path: None,
+            in_json: false,
+            files: USER,
+            render: crate::pages::render_background_preview,
+        }),
+        SettingsPageItem::SectionHeader("Coverage"),
+        SettingsPageItem::DynamicItem(coverage),
+        SettingsPageItem::SectionHeader("Image Adjustments"),
+        SettingsPageItem::SettingItem(background_setting!(
+            "Fit",
+            "Cover fills the area and may crop; Contain shows the whole image; Stretch ignores the aspect ratio.",
+            size
+        )),
+        SettingsPageItem::SettingItem(background_setting!(
+            "Position",
+            "Which part of the image stays visible when it is cropped.",
+            position
+        )),
+        SettingsPageItem::SettingItem(background_setting!(
+            "Image Opacity",
+            "How strongly the image shows through, from 0 to 100%.",
+            image_opacity
+        )),
+        SettingsPageItem::SettingItem(background_setting!(
+            "Blur",
+            "Blur radius, from 0 to 30 pixels.",
+            blur
+        )),
+        SettingsPageItem::SettingItem(background_setting!(
+            "Darken",
+            "Black overlay on the image, from 0 to 100%.",
+            overlay_opacity
+        )),
+        SettingsPageItem::SectionHeader("Readability"),
+        SettingsPageItem::SettingItem(background_setting!(
+            "Theme Tint",
+            "Theme background color laid over the image. Higher values keep text easier to read.",
+            editor_opacity
+        )),
+        SettingsPageItem::SettingItem(background_setting!(
+            "Gutter & Tab Opacity",
+            "Opacity of line-number gutters and file or terminal tabs.",
+            surface_opacity
+        )),
+        SettingsPageItem::SettingItem(background_setting!(
+            "AI Message Opacity",
+            "Opacity of AI conversation message backgrounds.",
+            message_opacity
+        )),
+        SettingsPageItem::SectionHeader("Reset"),
+        SettingsPageItem::ActionLink(ActionLink {
+            title: "Reset Background Settings".into(),
+            description: Some("Restore every background setting to its default.".into()),
+            button_text: "Reset".into(),
+            on_click: Arc::new(|_, window, cx| {
+                background_action(window, cx, |content, _| content.background = None);
+            }),
+            files: USER,
+        }),
+    ];
+    SettingsPage {
+        title: "Background",
+        items: items.into_boxed_slice(),
+    }
 }
 
 fn developer_page(cx: &App) -> SettingsPage {

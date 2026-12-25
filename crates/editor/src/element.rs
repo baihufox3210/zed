@@ -134,8 +134,16 @@ impl LineNumberStyle {
             Self::Breakpoint => colors.debugger_accent,
             Self::DiffAdded => colors.version_control_added,
             Self::DiffDeleted => colors.version_control_deleted,
-            Self::Active => colors.editor_active_line_number,
-            Self::Inactive => colors.editor_line_number,
+            Self::Active => {
+                let mut color = colors.editor_active_line_number;
+                color.l *= 0.8;
+                color
+            }
+            Self::Inactive => {
+                let mut color = colors.editor_line_number;
+                color.l *= 0.8;
+                color
+            }
         }
     }
 }
@@ -5138,7 +5146,11 @@ impl EditorElement {
     fn paint_background(&self, layout: &EditorLayout, window: &mut Window, cx: &mut App) {
         window.paint_layer(|window| {
             let scroll_top = layout.position_map.scroll_position.y;
-            let gutter_bg = cx.theme().colors().editor_gutter_background;
+            let gutter_bg = settings::background::chrome_surface_color(
+                cx.theme().colors().editor_gutter_background,
+                settings::background::Region::Editor,
+                cx,
+            );
             window.paint_quad(fill(layout.gutter_hitbox.bounds, gutter_bg));
             window.paint_quad(fill(
                 layout.position_map.text_hitbox.bounds,

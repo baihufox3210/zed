@@ -10366,7 +10366,14 @@ impl Render for Workspace {
                 div()
                     .h_full()
                     .w(relative(size))
-                    .bg(cx.theme().colors().editor_background)
+                    .bg(
+                        if settings::background::includes(settings::background::Region::Editor, cx)
+                        {
+                            gpui::transparent_black()
+                        } else {
+                            cx.theme().colors().editor_background
+                        },
+                    )
                     .border_color(cx.theme().colors().pane_group_border)
             })
         };
@@ -10470,7 +10477,11 @@ impl Render for Workspace {
                     .child(
                         div()
                             .id("workspace")
-                            .bg(colors.background)
+                            .bg(if settings::background::is_enabled(cx) {
+                                gpui::transparent_black()
+                            } else {
+                                colors.background
+                            })
                             .relative()
                             .flex_1()
                             .w_full()
@@ -10833,7 +10844,11 @@ impl Render for Workspace {
                                     .absolute()
                                     .overflow_hidden()
                                     .border_color(colors.border)
-                                    .bg(colors.background)
+                                    .bg(if settings::background::is_enabled(cx) {
+                                        gpui::transparent_black()
+                                    } else {
+                                        colors.background
+                                    })
                                     .child(zoomed_element)
                                     .inset_0()
                                     .shadow_lg();

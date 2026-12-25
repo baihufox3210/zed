@@ -5,3 +5,5 @@
 crates/zed/resources/windows/zed.sh text eol=lf
 script/upload-nightly text eol=lf
 script/lib/blob-store.sh text eol=lf
+
+patches/*.patch -text whitespace=-blank-at-eol
