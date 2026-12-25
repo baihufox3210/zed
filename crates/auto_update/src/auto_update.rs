@@ -47,6 +47,7 @@ impl std::fmt::Display for MissingDependencyError {
 impl std::error::Error for MissingDependencyError {}
 const POLL_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const NIGHTLY_POLL_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const REMOTE_SERVER_RELEASES_URL: &str = "https://github.com/baihufox3210/zed/releases";
 const REMOTE_SERVER_CACHE_LIMIT: usize = 5;
 
 #[cfg(target_os = "linux")]
@@ -597,7 +598,7 @@ impl AutoUpdater {
     // Ok(None).
     pub async fn download_remote_server_release(
         release_channel: ReleaseChannel,
-        version: Option<Version>,
+        _version: Option<Version>,
         os: &str,
         arch: &str,
         set_status: impl Fn(&str, &mut AsyncApp) + Send + 'static,
@@ -611,24 +612,16 @@ impl AutoUpdater {
         })?;
 
         set_status("Fetching remote server release", cx);
-        let release = Self::get_release_asset(
-            &this,
-            release_channel,
-            version,
-            "zed-remote-server",
-            os,
-            arch,
-            cx,
-        )
-        .await?;
+        let (client, commit) = this.read_with(cx, |this, cx| {
+            (this.client.http_client(), AppCommitSha::try_global(cx))
+        });
+        let release = remote_server_asset(&client, commit, os, arch).await?;
 
         let servers_dir = paths::remote_servers_dir();
         let channel_dir = servers_dir.join(release_channel.dev_name());
         let platform_dir = channel_dir.join(format!("{}-{}", os, arch));
         let version_path = platform_dir.join(format!("{}.gz", release.version));
         smol::fs::create_dir_all(&platform_dir).await.ok();
-
-        let client = this.read_with(cx, |this, _| this.client.http_client());
 
         if smol::fs::metadata(&version_path).await.is_err() {
             log::info!(
@@ -653,8 +646,8 @@ impl AutoUpdater {
     }
 
     pub async fn get_remote_server_release_url(
-        channel: ReleaseChannel,
-        version: Option<Version>,
+        _channel: ReleaseChannel,
+        _version: Option<Version>,
         os: &str,
         arch: &str,
         cx: &mut AsyncApp,
@@ -666,9 +659,10 @@ impl AutoUpdater {
                 .context("auto-update not initialized")
         })?;
 
-        let release =
-            Self::get_release_asset(&this, channel, version, "zed-remote-server", os, arch, cx)
-                .await?;
+        let (client, commit) = this.read_with(cx, |this, cx| {
+            (this.client.http_client(), AppCommitSha::try_global(cx))
+        });
+        let release = remote_server_asset(&client, commit, os, arch).await?;
 
         Ok(Some(release.url))
     }
@@ -993,6 +987,63 @@ impl AutoUpdater {
             Ok(kvp.read_kvp(SHOULD_SHOW_UPDATE_NOTIFICATION_KEY)?.is_some())
         })
     }
+}
+
+/// Finds the remote server that was built from the same commit as this app. Official servers
+/// can't be used, because they lack this fork's changes.
+async fn remote_server_asset(
+    client: &HttpClientWithUrl,
+    commit: Option<AppCommitSha>,
+    os: &str,
+    arch: &str,
+) -> Result<ReleaseAsset> {
+    let extension = if os == "windows" { "zip" } else { "gz" };
+    let file_name = format!("zed-remote-server-{os}-{arch}.{extension}");
+
+    if let Some(commit) = commit {
+        let version = format!("remote-server-{}", commit.full());
+        let url = format!("{REMOTE_SERVER_RELEASES_URL}/download/{version}/{file_name}");
+        if release_redirect(client, &url).await?.is_some() {
+            return Ok(ReleaseAsset { version, url });
+        }
+        log::warn!(
+            "no remote server was published for commit {}, using the latest one",
+            commit.full()
+        );
+    }
+
+    let latest_url = format!("{REMOTE_SERVER_RELEASES_URL}/latest/download/{file_name}");
+    let url = release_redirect(client, &latest_url)
+        .await?
+        .with_context(|| {
+            format!("no remote server has been published at {REMOTE_SERVER_RELEASES_URL} yet")
+        })?;
+    let version = url
+        .strip_suffix(&file_name)
+        .and_then(|url| url.trim_end_matches('/').rsplit('/').next())
+        .filter(|version| version.starts_with("remote-server-"))
+        .with_context(|| format!("unexpected remote server release: {url}"))?
+        .to_string();
+    Ok(ReleaseAsset { version, url })
+}
+
+/// GitHub redirects downloads of existing files. Not following it avoids downloading them.
+async fn release_redirect(client: &HttpClientWithUrl, url: &str) -> Result<Option<String>> {
+    let response = client.get(url, Default::default(), false).await?;
+    let status = response.status();
+    if status == http_client::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        status.is_redirection(),
+        "failed to look up remote server release {url}: {status}"
+    );
+    let location = response
+        .headers()
+        .get(http_client::http::header::LOCATION)
+        .context("remote server release redirect has no location")?
+        .to_str()?;
+    Ok(Some(location.to_string()))
 }
 
 async fn download_remote_server_binary(
@@ -1381,6 +1432,47 @@ mod tests {
 
     pub(super) struct InstallOverride(pub Rc<dyn Fn(&Path, &AsyncApp) -> Result<Option<PathBuf>>>);
     impl Global for InstallOverride {}
+
+    #[gpui::test]
+    async fn test_remote_server_asset() {
+        let client = FakeHttpClient::create(|request| async move {
+            let location = match request.uri().path() {
+                "/baihufox3210/zed/releases/download/remote-server-abc/zed-remote-server-linux-x86_64.gz" => {
+                    "https://example.com/signed"
+                }
+                "/baihufox3210/zed/releases/latest/download/zed-remote-server-linux-x86_64.gz" => {
+                    "https://github.com/baihufox3210/zed/releases/download/remote-server-def/zed-remote-server-linux-x86_64.gz"
+                }
+                _ => return Ok(Response::builder().status(404).body(Default::default())?),
+            };
+            Ok(Response::builder()
+                .status(302)
+                .header("location", location)
+                .body(Default::default())?)
+        });
+        let commit = |sha: &str| Some(AppCommitSha::new(sha.to_string()));
+
+        let exact = remote_server_asset(&client, commit("abc"), "linux", "x86_64")
+            .await
+            .expect("release exists");
+        assert_eq!(exact.version, "remote-server-abc");
+        assert_eq!(
+            exact.url,
+            "https://github.com/baihufox3210/zed/releases/download/remote-server-abc/zed-remote-server-linux-x86_64.gz"
+        );
+
+        let unpublished = remote_server_asset(&client, commit("123"), "linux", "x86_64")
+            .await
+            .expect("release exists");
+        assert_eq!(unpublished.version, "remote-server-def");
+        assert!(unpublished.url.contains("/download/remote-server-def/"));
+
+        assert!(
+            remote_server_asset(&client, commit("abc"), "windows", "x86_64")
+                .await
+                .is_err()
+        );
+    }
 
     #[gpui::test]
     fn test_auto_update_defaults_to_true(cx: &mut TestAppContext) {

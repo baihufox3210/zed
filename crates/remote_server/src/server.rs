@@ -1385,7 +1385,9 @@ fn cleanup_old_binaries() -> Result<()> {
 
         if let Some(file_name) = path.file_name()
             && let Some(version) = file_name.to_string_lossy().strip_prefix(&prefix)
-            && !is_new_version(version)
+            // Dev builds of the same version only differ in their commit, which has no order.
+            && (*release_channel::RELEASE_CHANNEL == ReleaseChannel::Dev
+                || !is_new_version(version))
             && !is_file_in_use(file_name)
         {
             log::info!("removing old remote server binary: {:?}", path);

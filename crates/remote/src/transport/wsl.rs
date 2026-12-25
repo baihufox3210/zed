@@ -220,7 +220,7 @@ impl WslRemoteConnection {
         cx: &mut AsyncApp,
     ) -> Result<Arc<RelPath>> {
         let version_str = match release_channel {
-            ReleaseChannel::Dev => "build".to_string(),
+            ReleaseChannel::Dev if super::builds_server_from_source() => "build".to_string(),
             _ => version.to_string(),
         };
 

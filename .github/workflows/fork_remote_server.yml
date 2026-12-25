@@ -1,0 +1,91 @@
+# Publishes the remote servers that this fork's builds of Zed download when connecting to a host.
+name: fork_remote_server
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: fork_remote_server-${{ github.sha }}
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+jobs:
+  build:
+    if: github.repository == 'baihufox3210/zed'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl, asset: zed-remote-server-linux-x86_64.gz }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, asset: zed-remote-server-linux-aarch64.gz }
+          - { runner: macos-15, target: aarch64-apple-darwin, asset: zed-remote-server-macos-aarch64.gz }
+          - { runner: macos-15, target: x86_64-apple-darwin, asset: zed-remote-server-macos-x86_64.gz }
+          - { runner: windows-2022, target: x86_64-pc-windows-msvc, asset: zed-remote-server-windows-x86_64.zip }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Allow long paths
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools clang lld cmake
+          echo "CC_$(echo '${{ matrix.target }}' | tr - _)=musl-gcc" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          rustup target add ${{ matrix.target }}
+          cargo --config .cargo/bundle-config.toml build --release --package remote_server --target ${{ matrix.target }}
+      - name: Package
+        if: runner.os != 'Windows'
+        run: |
+          binary=target/${{ matrix.target }}/release/remote-server
+          strip -x "$binary"
+          # Changing a binary invalidates its signature, and Apple Silicon refuses to run it then.
+          if [[ "$RUNNER_OS" == macOS ]]; then codesign --force --sign - "$binary"; fi
+          "$binary" version || [[ '${{ matrix.target }}' == x86_64-apple-darwin ]]
+          gzip --stdout --best "$binary" > '${{ matrix.asset }}'
+      - name: Package for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # SSH clients expect remote_server.exe inside the archive.
+          Copy-Item target/${{ matrix.target }}/release/remote-server.exe remote_server.exe
+          ./remote_server.exe version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Compress-Archive -Path remote_server.exe -DestinationPath '${{ matrix.asset }}'
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+          compression-level: 0
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: remote-server-${{ github.sha }}
+        run: |
+          gh run download '${{ github.run_id }}' --dir assets
+          gh release create "$TAG" assets/*/* --target '${{ github.sha }}' --latest \
+            --title "Remote server ${GITHUB_SHA::10}" \
+            --notes "Remote servers built from $GITHUB_SHA. Zed downloads them automatically."

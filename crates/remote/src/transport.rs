@@ -322,6 +322,15 @@ fn server_digest_script(path: &str, windows: bool) -> Result<String> {
     }
 }
 
+/// Servers built from source replace each other under a fixed name, whereas downloaded ones are
+/// named after their version, because an existing server isn't downloaded again.
+fn builds_server_from_source() -> bool {
+    cfg!(any(
+        debug_assertions,
+        feature = "build-remote-server-binary"
+    )) && std::env::var("ZED_BUILD_REMOTE_SERVER").as_deref() != Ok("never")
+}
+
 #[cfg(any(debug_assertions, feature = "build-remote-server-binary"))]
 async fn build_remote_server_from_source(
     platform: &crate::RemotePlatform,
